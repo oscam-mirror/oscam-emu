@@ -122,7 +122,7 @@ String.prototype.toHHMMSS = function () {
 	if (seconds < 10) {
 		seconds = "0" + seconds;
 	}
-	var time = days + hours + ':' + minutes + ':' + seconds;
+	var time = years + days + hours + ':' + minutes + ':' + seconds;
 	return time;
 }
 
@@ -1622,12 +1622,10 @@ $(document).ready(function () {
 		var wikihref = "https://git.streamboard.info/common/oscam/-/wikis/pages/configuration/oscam." + oscamconf + "#";
 		$("form table a").click(function () {
 			if (!$(this).attr("href") && !$(this).attr("name")) {
-				if ($(this).data('p')) {
-					var parm = $(this).data('p');
-				} else {
-					var parm = $(this).parent().next().find("input,select,textarea").attr('name');
+				var parm = $(this).data('p') || $(this).parent().find("input,select,textarea").attr('name') || $(this).parent().next().find("input,select,textarea").attr('name');
+				if (parm) {
+					window.open(wikihref + parm);
 				}
-				window.open(wikihref + parm);
 			}
 		});
 	}
@@ -2799,12 +2797,12 @@ $(function() {
 		var $cell = $(this).parent();
 		var inputName = null;
 
-		/* Try 1: Input in next cell (standard layout) */
-		var $input = $cell.next().find('input,select,textarea').first();
+		/* Try 1: Input in same cell */
+		var $input = $cell.find('input,select,textarea').first();
 
-		/* Try 2: Input in same cell */
+		/* Try 2: Input in next cell (standard layout) */
 		if (!$input.length) {
-			$input = $cell.find('input,select,textarea').first();
+			$input = $cell.next().find('input,select,textarea').first();
 		}
 
 		/* Try 3: For TH headers (like services), look in same column of next row */
@@ -2822,7 +2820,13 @@ $(function() {
 		}
 
 		/* Get param for external wiki link (use data-p override if present) */
-		var externalParam = $(this).data('p') || inputName;
+		var dataParam = $(this).data('p');
+		var externalParam = dataParam || inputName;
+
+		/* Use data-p (without trailing _N anchor suffix) for internal wiki lookup */
+		if (dataParam) {
+			inputName = String(dataParam).replace(/_\d+$/, '');
+		}
 
 		if (!inputName) return;
 
