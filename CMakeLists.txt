@@ -762,6 +762,8 @@ if (NOT HAVE_CLOCK_GETTIME)
 endif ()
 if (BUILD_TESTS)
 	# Test binary stays plain: no sign/upx — see Makefile rationale.
+	enable_testing ()
+	add_test (NAME oscam-tests COMMAND ${exe_name})
 	add_custom_target (run-tests COMMAND ${CMAKE_COMMAND} -E echo "Running ${exe_name}..." COMMAND ./${exe_name} DEPENDS ${exe_name} WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 else (BUILD_TESTS)
 	if (WITH_SIGNING EQUAL 1)

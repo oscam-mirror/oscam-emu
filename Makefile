@@ -2,7 +2,7 @@ SHELL = /bin/sh
 
 .SUFFIXES:
 .SUFFIXES: .o .c
-.PHONY: all tests help README.build README.config simple default debug config menuconfig allyesconfig allnoconfig defconfig clean distclean submodules
+.PHONY: all tests run-tests help README.build README.config simple default debug config menuconfig allyesconfig allnoconfig defconfig clean distclean submodules
 
 VER        := $(shell ./config.sh --oscam-version)
 GIT_SHA    := $(shell ./config.sh --oscam-commit)
@@ -552,7 +552,10 @@ $(OBJDIR)/%.o: %.c Makefile
 -include $(subst .o,.d,$(OBJ))
 
 tests:
-	@-$(MAKE) --no-print-directory BUILD_TESTS=1 BUILD_DIR=$(TESTS_BUILD_DIR) OSCAM_BIN=$(TESTS_BIN)
+	@$(MAKE) --no-print-directory BUILD_TESTS=1 BUILD_DIR=$(TESTS_BUILD_DIR) OSCAM_BIN=$(TESTS_BIN)
+
+run-tests: tests
+	./$(TESTS_BIN)
 
 config:
 	$(SHELL) ./config.sh --gui
