@@ -122,7 +122,7 @@ String.prototype.toHHMMSS = function () {
 	if (seconds < 10) {
 		seconds = "0" + seconds;
 	}
-	var time = days + hours + ':' + minutes + ':' + seconds;
+	var time = years + days + hours + ':' + minutes + ':' + seconds;
 	return time;
 }
 
@@ -271,7 +271,7 @@ $(function () {
 	$(".sizemls a, .sizeml a").click(function () {
 		maxloglines = parseInt($(this).attr('sendval'));
 		$("#sizemfrom").text(' Switch displayed log lines from ' + maxloglines + ' to ');
-		for (var i = 32; i <= 512; i *= 2) {
+		for (var i = 32; i <= 1024; i *= 2) {
 			$("#sizem" + i).attr('class', (maxloglines == i) ? 'sizemls' : 'sizeml');
 		}
 		return false;
@@ -627,11 +627,6 @@ function updateUserpage(data) {
 			if (!is_nopoll('usercol21')) {
 				$(uid + " td.usercol21").text(item.user.stats.n_requ_m);
 			}
-			if (!is_nopoll('usercol20')) {
-				$(uid + " td.usercol20")
-					.attr('title', item.user.expview)
-					.text(item.user.stats.expdate);
-			}
 			break;
 
 		case 'connected':
@@ -763,6 +758,12 @@ function updateUserpage(data) {
 				}
 			}
 			break;
+		}
+
+		if (!is_nopoll('usercol20')) {
+			$(uid + " td.usercol20")
+				.attr('title', item.user.expview)
+				.text(item.user.expdate);
 		}
 
 		if (typeof custompoll == 'function') {
@@ -1329,8 +1330,9 @@ function updateStatuspage(data) {
 					.html(item.times.online.toHHMMSS() + '<br>' + item.times.idle.toHHMMSS())
 					.attr('title', 'Login: ' + item.times.loginfmt);
 			} else {
+				var loginParts = item.times.loginfmt.split(/\s+/);
 				$(uid + " > td.statuscol15")
-					.html(item.times.loginfmt.substring(0, 8) + '<br>' + item.times.loginfmt.substring(10, 18))
+					.html(loginParts.length > 1 ? loginParts[0] + '<br>' + loginParts[1] : item.times.loginfmt)
 					.attr('title', 'Online: ' + item.times.online.toHHMMSS() + '\nIDLE: ' + item.times.idle.toHHMMSS());
 			}
 		}
@@ -1620,12 +1622,10 @@ $(document).ready(function () {
 		var wikihref = "https://git.streamboard.info/common/oscam/-/wikis/pages/configuration/oscam." + oscamconf + "#";
 		$("form table a").click(function () {
 			if (!$(this).attr("href") && !$(this).attr("name")) {
-				if ($(this).data('p')) {
-					var parm = $(this).data('p');
-				} else {
-					var parm = $(this).parent().next().find("input,select,textarea").attr('name');
+				var parm = $(this).data('p') || $(this).parent().find("input,select,textarea").attr('name') || $(this).parent().next().find("input,select,textarea").attr('name');
+				if (parm) {
+					window.open(wikihref + parm);
 				}
-				window.open(wikihref + parm);
 			}
 		});
 	}
@@ -2797,12 +2797,12 @@ $(function() {
 		var $cell = $(this).parent();
 		var inputName = null;
 
-		/* Try 1: Input in next cell (standard layout) */
-		var $input = $cell.next().find('input,select,textarea').first();
+		/* Try 1: Input in same cell */
+		var $input = $cell.find('input,select,textarea').first();
 
-		/* Try 2: Input in same cell */
+		/* Try 2: Input in next cell (standard layout) */
 		if (!$input.length) {
-			$input = $cell.find('input,select,textarea').first();
+			$input = $cell.next().find('input,select,textarea').first();
 		}
 
 		/* Try 3: For TH headers (like services), look in same column of next row */
@@ -2820,7 +2820,13 @@ $(function() {
 		}
 
 		/* Get param for external wiki link (use data-p override if present) */
-		var externalParam = $(this).data('p') || inputName;
+		var dataParam = $(this).data('p');
+		var externalParam = dataParam || inputName;
+
+		/* Use data-p (without trailing _N anchor suffix) for internal wiki lookup */
+		if (dataParam) {
+			inputName = String(dataParam).replace(/_\d+$/, '');
+		}
 
 		if (!inputName) return;
 
