@@ -659,15 +659,22 @@ static void setActiveSubMenu(struct templatevars *vars, int8_t active)
 	}
 }
 
+static bool webif_deny_readonly(struct templatevars *vars)
+{
+	if(cfg.http_readonly)
+	{
+		tpl_addMsg(vars, "WebIf is in readonly mode. No changes are possible!");
+		return true;
+	}
+	return false;
+}
+
 static void webif_save_config(char *section, struct templatevars *vars, struct uriparams *params)
 {
 	if(!streq(getParam(params, "action"), "execute"))
 		{ return; }
-	if(cfg.http_readonly)
-	{
-		tpl_addMsg(vars, "WebIf is in readonly mode. No changes are possible!");
-		return;
-	}
+	if(webif_deny_readonly(vars))
+		{ return; }
 	int i;
 	int cnt = (*params).paramcount;
 	for(i = 0; i < cnt; i++)
@@ -1184,92 +1191,101 @@ static char *send_oscam_config_gbox(struct templatevars *vars, struct uriparams 
 	 */
 	if(streq(getParam(params, "action"), "Online peers"))
 	{
-		gbox_get_online_peers();
-		// init var
-		len_gbox_save_gsms=cs_strlen(getParam(params, "gbox_msg_type"));
-		len_gbox_msg_type=cs_strlen(getParam(params, "gbox_msg_type"));
-		len_gbox_msg_txt=cs_strlen(getParam(params, "gbox_msg_txt"));
-		if(len_gbox_msg_txt>GBOX_MAX_MSG_TXT) { len_gbox_msg_txt=GBOX_MAX_MSG_TXT; }
-		// retrieve value from Webif
-		cs_strncpy(local_gbox_save_gsms, getParam(params, "gbox_save_gsms"), len_gbox_save_gsms+1);
-		cfg.gbox_save_gsms=atoi(local_gbox_save_gsms);
-		cs_strncpy(local_gbox_msg_type, getParam(params, "gbox_msg_type"), len_gbox_msg_type+1);
-		cfg.gbox_msg_type=atoi(local_gbox_msg_type);
-		cs_strncpy(cfg.gbox_msg_txt,getParam(params, "gbox_msg_txt"), len_gbox_msg_txt+1);
+		if(!webif_deny_readonly(vars))
+		{
+			gbox_get_online_peers();
+			// init var
+			len_gbox_save_gsms=cs_strlen(getParam(params, "gbox_msg_type"));
+			len_gbox_msg_type=cs_strlen(getParam(params, "gbox_msg_type"));
+			len_gbox_msg_txt=cs_strlen(getParam(params, "gbox_msg_txt"));
+			if(len_gbox_msg_txt>GBOX_MAX_MSG_TXT) { len_gbox_msg_txt=GBOX_MAX_MSG_TXT; }
+			// retrieve value from Webif
+			cs_strncpy(local_gbox_save_gsms, getParam(params, "gbox_save_gsms"), len_gbox_save_gsms+1);
+			cfg.gbox_save_gsms=atoi(local_gbox_save_gsms);
+			cs_strncpy(local_gbox_msg_type, getParam(params, "gbox_msg_type"), len_gbox_msg_type+1);
+			cfg.gbox_msg_type=atoi(local_gbox_msg_type);
+			cs_strncpy(cfg.gbox_msg_txt,getParam(params, "gbox_msg_txt"), len_gbox_msg_txt+1);
+		}
 	}
 	/*
 	 *  Action when ResetGSMS button is pressed
 	 */
 	if(streq(getParam(params, "action"), "resetallgsms"))
 	{
-		cfg.gbox_save_gsms = 0;
-		cfg.gbox_msg_type = 0;
-		for(i = 0; i < GBOX_MAX_DEST_PEERS; i++)
+		if(!webif_deny_readonly(vars))
 		{
-			cfg.gbox_dest_peers[i]='\0';
+			cfg.gbox_save_gsms = 0;
+			cfg.gbox_msg_type = 0;
+			for(i = 0; i < GBOX_MAX_DEST_PEERS; i++)
+			{
+				cfg.gbox_dest_peers[i]='\0';
+			}
+			cfg.gbox_dest_peers_num=0;
+			for(i = 0; i < GBOX_MAX_MSG_TXT; i++)
+			{
+				cfg.gbox_msg_txt[i]='\0';
+			}
+			tpl_addMsg(vars, "GBOX: Reset GSMS datas done!");
 		}
-		cfg.gbox_dest_peers_num=0;
-		for(i = 0; i < GBOX_MAX_MSG_TXT; i++)
-		{
-			cfg.gbox_msg_txt[i]='\0';
-		}
-		tpl_addMsg(vars, "GBOX: Reset GSMS datas done!");
 	}
 	/*
 	 * Action when Send GSMS is pressed
 	 */
 	if(streq(getParam(params, "action"), "Send GSMS"))
 	{
-		// init var
-		len_gbox_msg_type=cs_strlen(getParam(params, "gbox_msg_type"));
-		len_gbox_dest_peers=cs_strlen(trim(getParam(params, "gbox_dest_peers")));
-		len_gbox_msg_txt=cs_strlen(getParam(params, "gbox_msg_txt"));
-		if(len_gbox_msg_txt>GBOX_MAX_MSG_TXT) { len_gbox_msg_txt=GBOX_MAX_MSG_TXT; }
-		// retrieve value from Webif
-		cs_strncpy(local_gbox_msg_type, getParam(params, "gbox_msg_type"), len_gbox_msg_type+1);
-		cfg.gbox_msg_type=atoi(local_gbox_msg_type);
-		cs_strncpy(local_gbox_dest_peers, strtoupper(trim(getParam(params, "gbox_dest_peers"))), len_gbox_dest_peers+1);
-		cs_strncpy(tmp_gbox_dest_peers, strtoupper(trim(getParam(params, "gbox_dest_peers"))), len_gbox_dest_peers+1);
-		cs_strncpy(cfg.gbox_msg_txt,getParam(params, "gbox_msg_txt"), len_gbox_msg_txt+1);
-		n=0;
-		for (ptr1 = strtok_r(tmp_gbox_dest_peers, ",", &saveptr1); (ptr1); ptr1 = strtok_r(NULL, ",", &saveptr1))
+		if(!webif_deny_readonly(vars))
 		{
-			s=trim(ptr1);
-			if ((n < GBOX_MAX_DEST_PEERS) && (s[strspn(s, "0123456789abcdefABCDEF")] == 0))
-			{ cfg.gbox_dest_peers[n++] = a2i(trim(ptr1), cs_strlen(trim(ptr1))); }
-		}
-		cfg.gbox_dest_peers_num = n;
-		/*
-			Start sending GBox SMS
-		*/
-		if((cs_strlen(cfg.gbox_msg_txt) > 5))
-		{
-			isbroadcast=strstr(local_gbox_dest_peers, "FFFF");
-			if(isbroadcast == NULL)
+			// init var
+			len_gbox_msg_type=cs_strlen(getParam(params, "gbox_msg_type"));
+			len_gbox_dest_peers=cs_strlen(trim(getParam(params, "gbox_dest_peers")));
+			len_gbox_msg_txt=cs_strlen(getParam(params, "gbox_msg_txt"));
+			if(len_gbox_msg_txt>GBOX_MAX_MSG_TXT) { len_gbox_msg_txt=GBOX_MAX_MSG_TXT; }
+			// retrieve value from Webif
+			cs_strncpy(local_gbox_msg_type, getParam(params, "gbox_msg_type"), len_gbox_msg_type+1);
+			cfg.gbox_msg_type=atoi(local_gbox_msg_type);
+			cs_strncpy(local_gbox_dest_peers, strtoupper(trim(getParam(params, "gbox_dest_peers"))), len_gbox_dest_peers+1);
+			cs_strncpy(tmp_gbox_dest_peers, strtoupper(trim(getParam(params, "gbox_dest_peers"))), len_gbox_dest_peers+1);
+			cs_strncpy(cfg.gbox_msg_txt,getParam(params, "gbox_msg_txt"), len_gbox_msg_txt+1);
+			n=0;
+			for (ptr1 = strtok_r(tmp_gbox_dest_peers, ",", &saveptr1); (ptr1); ptr1 = strtok_r(NULL, ",", &saveptr1))
 			{
-				n =0;
-				for (i = 0, ptr1 = strtok_r(local_gbox_dest_peers, ",", &saveptr1); (i < 4) && (ptr1); ptr1 = strtok_r(NULL, ",", &saveptr1))
+				s=trim(ptr1);
+				if ((n < GBOX_MAX_DEST_PEERS) && (s[strspn(s, "0123456789abcdefABCDEF")] == 0))
+				{ cfg.gbox_dest_peers[n++] = a2i(trim(ptr1), cs_strlen(trim(ptr1))); }
+			}
+			cfg.gbox_dest_peers_num = n;
+			/*
+				Start sending GBox SMS
+			*/
+			if((cs_strlen(cfg.gbox_msg_txt) > 5))
+			{
+				isbroadcast=strstr(local_gbox_dest_peers, "FFFF");
+				if(isbroadcast == NULL)
 				{
-					s=ptr1;
-					if ((n < GBOX_MAX_DEST_PEERS) && (s[strspn(s, "0123456789abcdefABCDEF")] == 0))
+					n =0;
+					for (i = 0, ptr1 = strtok_r(local_gbox_dest_peers, ",", &saveptr1); (i < 4) && (ptr1); ptr1 = strtok_r(NULL, ",", &saveptr1))
 					{
-						gbox_dest_peers_tmp = a2i(ptr1, 4);
-						if(gbox_direct_send_gsms(gbox_dest_peers_tmp, cfg.gbox_msg_type, cfg.gbox_msg_txt)) { cs_log("GBOX  message sent to[%04X] type[%d] text[%s] ", gbox_dest_peers_tmp, cfg.gbox_msg_type, cfg.gbox_msg_txt);}
-						n++;
+						s=ptr1;
+						if ((n < GBOX_MAX_DEST_PEERS) && (s[strspn(s, "0123456789abcdefABCDEF")] == 0))
+						{
+							gbox_dest_peers_tmp = a2i(ptr1, 4);
+							if(gbox_direct_send_gsms(gbox_dest_peers_tmp, cfg.gbox_msg_type, cfg.gbox_msg_txt)) { cs_log("GBOX  message sent to[%04X] type[%d] text[%s] ", gbox_dest_peers_tmp, cfg.gbox_msg_type, cfg.gbox_msg_txt);}
+							n++;
+						}
 					}
+					tpl_addMsg(vars, "GBOX Send SMS: individual messages started.");
 				}
-				tpl_addMsg(vars, "GBOX Send SMS: individual messages started.");
+				else
+				{
+					if(gbox_direct_send_gsms(0xFFFF, cfg.gbox_msg_type, cfg.gbox_msg_txt)) { cs_log("GBOX broadcast message sent type[%d] text[%s] ", cfg.gbox_msg_type, cfg.gbox_msg_txt);}
+					tpl_addMsg(vars, "GBOX Send SMS: broadcast started.");
+				}
 			}
 			else
 			{
-				if(gbox_direct_send_gsms(0xFFFF, cfg.gbox_msg_type, cfg.gbox_msg_txt)) { cs_log("GBOX broadcast message sent type[%d] text[%s] ", cfg.gbox_msg_type, cfg.gbox_msg_txt);}
-				tpl_addMsg(vars, "GBOX Send SMS: broadcast started.");
+				cs_log("GBox SMS: destination peers or message text not specified or too short");
+				tpl_addMsg(vars, "GBOX: Send SMS failed - error in input fields: dest peers or text message.");
 			}
-		}
-		else
-		{
-			cs_log("GBox SMS: destination peers or message text not specified or too short");
-			tpl_addMsg(vars, "GBOX: Send SMS failed - error in input fields: dest peers or text message.");
 		}
 	}
 
@@ -1410,12 +1426,15 @@ static char *send_oscam_config_cccam(struct templatevars *vars, struct uriparams
 
 	if(strcmp(getParam(params, "button"), "Refresh list") == 0)
 	{
-		cs_log_dbg(D_TRACE, "Entitlements: Refresh Shares start");
+		if(!webif_deny_readonly(vars))
+		{
+			cs_log_dbg(D_TRACE, "Entitlements: Refresh Shares start");
 #ifdef MODULE_CCCSHARE
-		refresh_shares();
+			refresh_shares();
 #endif
-		cs_log_dbg(D_TRACE, "Entitlements: Refresh Shares finished");
-		tpl_addMsg(vars, "Refresh Shares started");
+			cs_log_dbg(D_TRACE, "Entitlements: Refresh Shares finished");
+			tpl_addMsg(vars, "Refresh Shares started");
+		}
 	}
 
 	webif_save_config("cccam", vars, params);
@@ -1930,7 +1949,7 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 	if(!apicall) { setActiveMenu(vars, MNU_READERS); }
 	if(!apicall)
 	{
-		if(strcmp(getParam(params, "action"), "resetallrdrstats") == 0)
+		if(strcmp(getParam(params, "action"), "resetallrdrstats") == 0 && !webif_deny_readonly(vars))
 		{
 			clear_all_rdr_stats();
 		}
@@ -1938,17 +1957,17 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 
 	tpl_addVar(vars, TPLADD, "READERACTIONCOLS", config_enabled(WITH_LB) ? "6" : "5");
 
-	if(strcmp(getParam(params, "action"), "resetuserstats") == 0)
+	if(strcmp(getParam(params, "action"), "resetuserstats") == 0 && !webif_deny_readonly(vars))
 	{
 		clear_info_clients_stats();
 	}
-	if(strcmp(getParam(params, "action"), "resetreaderstats") == 0)
+	if(strcmp(getParam(params, "action"), "resetreaderstats") == 0 && !webif_deny_readonly(vars))
 	{
 		clear_info_readers_stats();
 	}
 	if(strcmp(getParam(params, "action"), "reloadreaders") == 0)
 	{
-		if(!cfg.http_readonly)
+		if(!webif_deny_readonly(vars))
 		{
 			refresh_oscam(REFR_READERS);
 			refresh_oscam(REFR_ACCOUNTS);
@@ -2026,7 +2045,7 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 		}
 	}
 
-	if(strcmp(getParam(params, "action"), "reread") == 0)
+	if(strcmp(getParam(params, "action"), "reread") == 0 && !webif_deny_readonly(vars))
 	{
 		rdr = get_reader_by_label(getParam(params, "label"));
 		if(rdr)
@@ -2469,6 +2488,8 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 
 	if(strcmp(getParam(params, "action"), "Add") == 0)
 	{
+		if(webif_deny_readonly(vars))
+			{ return send_oscam_reader(vars, params, 0); }
 		// Add new reader
 		struct s_reader *newrdr;
 		if(!cs_malloc(&newrdr, sizeof(struct s_reader))) { return "0"; }
@@ -2486,52 +2507,53 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 	}
 	else if(strcmp(getParam(params, "action"), "Save") == 0)
 	{
-
-		rdr = get_reader_by_label(getParam(params, "label"));
-		if(!rdr)
-			{ return NULL; }
-		//if (is_network_reader(rdr))
-		//  inactivate_reader(rdr); //Stop reader before reinitialization
-		char servicelabels[1024] = "";
-		char servicelabelslb[1024] = "";
-
-		for(i = 0; i < (*params).paramcount; ++i)
+		if(!webif_deny_readonly(vars))
 		{
-			if((strcmp((*params).params[i], "reader")) && (strcmp((*params).params[i], "action")))
+			rdr = get_reader_by_label(getParam(params, "label"));
+			if(!rdr)
+				{ return NULL; }
+			//if (is_network_reader(rdr))
+			//  inactivate_reader(rdr); //Stop reader before reinitialization
+			char servicelabels[1024] = "";
+			char servicelabelslb[1024] = "";
+
+			for(i = 0; i < (*params).paramcount; ++i)
 			{
-				if(!strcmp((*params).params[i], "services"))
-					{ snprintf(servicelabels + cs_strlen(servicelabels), sizeof(servicelabels) - cs_strlen(servicelabels), "%s,", (*params).values[i]); }
-				else if(!strcmp((*params).params[i], "lb_whitelist_services"))
-					{ snprintf(servicelabelslb + cs_strlen(servicelabelslb), sizeof(servicelabelslb) - cs_strlen(servicelabelslb), "%s,", (*params).values[i]); }
-				else
-					/*if(cs_strlen((*params).values[i]) > 0)*/
-					{ chk_reader((*params).params[i], (*params).values[i], rdr); }
-			}
-			//printf("param %s value %s\n",(*params).params[i], (*params).values[i]);
-		}
-		chk_reader("services", servicelabels, rdr);
-		chk_reader("lb_whitelist_services", servicelabelslb, rdr);
-
-		if(is_network_reader(rdr))    //physical readers make trouble if re-started
-		{
-			if(rdr)
+				if((strcmp((*params).params[i], "reader")) && (strcmp((*params).params[i], "action")))
 				{
-					if(rdr->typ != R_GBOX)
-						{
-							restart_cardreader(rdr, 1);
-						}
-#ifdef MODULE_GBOX
+					if(!strcmp((*params).params[i], "services"))
+						{ snprintf(servicelabels + cs_strlen(servicelabels), sizeof(servicelabels) - cs_strlen(servicelabels), "%s,", (*params).values[i]); }
+					else if(!strcmp((*params).params[i], "lb_whitelist_services"))
+						{ snprintf(servicelabelslb + cs_strlen(servicelabelslb), sizeof(servicelabelslb) - cs_strlen(servicelabelslb), "%s,", (*params).values[i]); }
 					else
-						{
-							//cs_log("SAVE - single gbox reader %s restarted by WebIf", rdr->label);
-							restart_gbox_peer(rdr->label, 0, 0);
-						}
-#endif
+						/*if(cs_strlen((*params).values[i]) > 0)*/
+						{ chk_reader((*params).params[i], (*params).values[i], rdr); }
 				}
+				//printf("param %s value %s\n",(*params).params[i], (*params).values[i]);
+			}
+			chk_reader("services", servicelabels, rdr);
+			chk_reader("lb_whitelist_services", servicelabelslb, rdr);
+
+			if(is_network_reader(rdr))    //physical readers make trouble if re-started
+			{
+				if(rdr)
+					{
+						if(rdr->typ != R_GBOX)
+							{
+								restart_cardreader(rdr, 1);
+							}
+#ifdef MODULE_GBOX
+						else
+							{
+								//cs_log("SAVE - single gbox reader %s restarted by WebIf", rdr->label);
+								restart_gbox_peer(rdr->label, 0, 0);
+							}
+#endif
+					}
+			}
+
+			if(write_server() != 0) { tpl_addMsg(vars, "Write Config failed!"); } else { tpl_addMsg(vars, "Reader config updated and saved"); }
 		}
-
-		if(write_server() != 0) { tpl_addMsg(vars, "Write Config failed!"); } else { tpl_addMsg(vars, "Reader config updated and saved"); }
-
 	}
 
 	rdr = get_reader_by_label(reader_);
@@ -3463,7 +3485,7 @@ static char *send_oscam_reader_stats(struct templatevars *vars, struct uriparams
 					"disabled", "stopped"
 					};
 
-	if(strcmp(getParam(params, "action"), "resetstat") == 0)
+	if(strcmp(getParam(params, "action"), "resetstat") == 0 && !webif_deny_readonly(vars))
 	{
 		char *rcs = getParam(params, "rc");
 		int32_t retval = 0;
@@ -3485,7 +3507,7 @@ static char *send_oscam_reader_stats(struct templatevars *vars, struct uriparams
 
 	}
 
-	if(strcmp(getParam(params, "action"), "deleterecord") == 0)
+	if(strcmp(getParam(params, "action"), "deleterecord") == 0 && !webif_deny_readonly(vars))
 	{
 		char *record = getParam(params, "record");
 		if(cs_strlen(record) > 0)
@@ -3501,7 +3523,7 @@ static char *send_oscam_reader_stats(struct templatevars *vars, struct uriparams
 		}
 	}
 
-	if(strcmp(getParam(params, "action"), "updateecmlen") == 0)
+	if(strcmp(getParam(params, "action"), "updateecmlen") == 0 && !webif_deny_readonly(vars))
 	{
 		update_ecmlen_from_stat(rdr);
 		write_server();
@@ -3748,6 +3770,8 @@ static char *send_oscam_reader_stats(struct templatevars *vars, struct uriparams
 		{ return tpl_getTpl(vars, "APIREADERSTATS"); }
 }
 
+static char *send_oscam_user_config(struct templatevars *vars, struct uriparams *params, int32_t apicall);
+
 static char *send_oscam_user_config_edit(struct templatevars *vars, struct uriparams *params, int32_t apicall)
 {
 	struct s_auth *account, *ptr, *chk;
@@ -3782,6 +3806,16 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 	// Create a new user if it doesn't yet
 	if(account == NULL)
 	{
+		if(cfg.http_readonly)
+		{
+			if(apicall)
+			{
+				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "API is in readonly mode");
+				return tpl_getTpl(vars, "APIERROR");
+			}
+			webif_deny_readonly(vars);
+			return send_oscam_user_config(vars, params, 0);
+		}
 		i = 1;
 		while(cs_strlen(user) < 1)
 		{
@@ -3810,28 +3844,40 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 
 	if((strcmp(getParam(params, "action"), "Save") == 0) || (strcmp(getParam(params, "action"), "Save As") == 0))
 	{
-		char servicelabels[1024] = "";
-
-		for(i = 0; i < (*params).paramcount; i++)
+		if(cfg.http_readonly)
 		{
-			if((strcmp((*params).params[i], "action")) &&
-					(strcmp((*params).params[i], "user")) &&
-					(strcmp((*params).params[i], "newuser")) &&
-					(strcmp((*params).params[i], "part")))
+			if(apicall)
 			{
-
-				if(!strcmp((*params).params[i], "services"))
-					{ snprintf(servicelabels + cs_strlen(servicelabels), sizeof(servicelabels) - cs_strlen(servicelabels), "%s,", (*params).values[i]); }
-				else
-					{ chk_account((*params).params[i], (*params).values[i], account); }
+				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "API is in readonly mode");
+				return tpl_getTpl(vars, "APIERROR");
 			}
+			webif_deny_readonly(vars);
 		}
-		chk_account("services", servicelabels, account);
+		else
+		{
+			char servicelabels[1024] = "";
 
-		refresh_oscam(REFR_CLIENTS);
+			for(i = 0; i < (*params).paramcount; i++)
+			{
+				if((strcmp((*params).params[i], "action")) &&
+						(strcmp((*params).params[i], "user")) &&
+						(strcmp((*params).params[i], "newuser")) &&
+						(strcmp((*params).params[i], "part")))
+				{
 
-		if(write_userdb() != 0) { tpl_addMsg(vars, "Write Config failed!"); }
-		else if(strcmp(getParam(params, "action"), "Save As") != 0) { tpl_addMsg(vars, "User Account updated and saved"); }
+					if(!strcmp((*params).params[i], "services"))
+						{ snprintf(servicelabels + cs_strlen(servicelabels), sizeof(servicelabels) - cs_strlen(servicelabels), "%s,", (*params).values[i]); }
+					else
+						{ chk_account((*params).params[i], (*params).values[i], account); }
+				}
+			}
+			chk_account("services", servicelabels, account);
+
+			refresh_oscam(REFR_CLIENTS);
+
+			if(write_userdb() != 0) { tpl_addMsg(vars, "Write Config failed!"); }
+			else if(strcmp(getParam(params, "action"), "Save As") != 0) { tpl_addMsg(vars, "User Account updated and saved"); }
+		}
 	}
 
 	tpl_addVar(vars, TPLADD, "USERNAME", xml_encode(vars, account->usr));
@@ -4635,41 +4681,48 @@ static char *send_oscam_user_config(struct templatevars *vars, struct uriparams 
 
 	if((strcmp(getParam(params, "action"), "disable") == 0) || (strcmp(getParam(params, "action"), "enable") == 0))
 	{
-		account = get_account_by_name(getParam(params, "user"));
-		if(account)
+		if(cfg.http_readonly)
 		{
-			if(strcmp(getParam(params, "action"), "disable") == 0)
-			{
-				account->disabled = 1;
-				kill_account_thread(account);
-			}
-			else
-				{ account->disabled = 0; }
-			if(write_userdb() != 0) { tpl_addMsg(vars, "Write Config failed!"); }
+			tpl_addMsg(vars, "WebIf is in readonly mode. Enabling or disabling users is not possible!");
 		}
 		else
 		{
-			tpl_addMsg(vars, "Sorry but the specified user doesn't exist. No deletion will be made!");
+			account = get_account_by_name(getParam(params, "user"));
+			if(account)
+			{
+				if(strcmp(getParam(params, "action"), "disable") == 0)
+				{
+					account->disabled = 1;
+					kill_account_thread(account);
+				}
+				else
+					{ account->disabled = 0; }
+				if(write_userdb() != 0) { tpl_addMsg(vars, "Write Config failed!"); }
+			}
+			else
+			{
+				tpl_addMsg(vars, "Sorry but the specified user doesn't exist. No deletion will be made!");
+			}
 		}
 	}
 
-	if(strcmp(getParam(params, "action"), "resetstats") == 0)
+	if(strcmp(getParam(params, "action"), "resetstats") == 0 && !webif_deny_readonly(vars))
 	{
 		account = get_account_by_name(getParam(params, "user"));
 		if(account) { clear_account_stats(account); }
 	}
 
-	if(strcmp(getParam(params, "action"), "resetuserstats") == 0)
+	if(strcmp(getParam(params, "action"), "resetuserstats") == 0 && !webif_deny_readonly(vars))
 	{
 		clear_info_clients_stats();
 	}
 
-	if(strcmp(getParam(params, "action"), "resetreaderstats") == 0)
+	if(strcmp(getParam(params, "action"), "resetreaderstats") == 0 && !webif_deny_readonly(vars))
 	{
 		clear_info_readers_stats();
 	}
 
-	if(strcmp(getParam(params, "action"), "resetalluserstats") == 0)
+	if(strcmp(getParam(params, "action"), "resetalluserstats") == 0 && !webif_deny_readonly(vars))
 	{
 		clear_all_account_stats();
 	}
@@ -5616,7 +5669,7 @@ static char *send_oscam_logpoll(struct templatevars * vars, struct uriparams * p
 
 #ifdef WITH_DEBUG
 	char *debuglvl = getParam(params, "debug");
-	if(cs_strlen(debuglvl) > 0) {
+	if(cs_strlen(debuglvl) > 0 && !cfg.http_readonly) {
 		int32_t dblvl = atoi(debuglvl);
 		if(cs_dblevel != dblvl) {
 			if(dblvl >= 0 && dblvl <= 65535) { cs_dblevel = dblvl; }
@@ -5693,7 +5746,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		if (config_enabled(WITH_LB))
 			tpl_addVar(vars, TPLADD, "STATUSCOL14HEAD","LB Value/");
 	}
-	if(strcmp(getParam(params, "action"), "kill") == 0)
+	if(strcmp(getParam(params, "action"), "kill") == 0 && !webif_deny_readonly(vars))
 	{
 		char *cptr = getParam(params, "threadid");
 		struct s_client *cl = NULL;
@@ -5714,15 +5767,15 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		}
 	}
 
-	if(strcmp(getParam(params, "action"), "resetuserstats") == 0)
+	if(strcmp(getParam(params, "action"), "resetuserstats") == 0 && !webif_deny_readonly(vars))
 	{
 		clear_info_clients_stats();
 	}
-	if(strcmp(getParam(params, "action"), "resetreaderstats") == 0)
+	if(strcmp(getParam(params, "action"), "resetreaderstats") == 0 && !webif_deny_readonly(vars))
 	{
 		clear_info_readers_stats();
 	}
-	if(strcmp(getParam(params, "action"), "restart") == 0)
+	if(strcmp(getParam(params, "action"), "restart") == 0 && !webif_deny_readonly(vars))
 	{
 		struct s_reader *rdr = get_reader_by_label(getParam(params, "label"));
 		if(rdr)
@@ -5742,7 +5795,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 	}
 
 	char *debuglvl = getParam(params, "debug");
-	if(cs_strlen(debuglvl) > 0)
+	if(cs_strlen(debuglvl) > 0 && !webif_deny_readonly(vars))
 	{
 #ifndef WITH_DEBUG
 		cs_log("*** Warning: Debug Support not compiled in ***");
@@ -5754,7 +5807,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 	}
 
 	char *hide = getParam(params, "hide");
-	if(cs_strlen(hide) > 0)
+	if(cs_strlen(hide) > 0 && !webif_deny_readonly(vars))
 	{
 		struct s_client *hideidx = NULL;
 		sscanf(hide, "%p", (void **)(void *)&hideidx);
@@ -5764,7 +5817,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 	}
 
 	char *hideidle = getParam(params, "hideidle");
-	if(cs_strlen(hideidle) > 0)
+	if(cs_strlen(hideidle) > 0 && !webif_deny_readonly(vars))
 	{
 		if(atoi(hideidle) == 2)
 		{
@@ -6903,11 +6956,18 @@ static char *send_oscam_services_edit(struct templatevars * vars, struct uripara
 	setActiveMenu(vars, MNU_SERVICES);
 
 	cs_strncpy(label, strtolower(getParam(params, "service")), sizeof(label));
-	++cfg_sidtab_generation;
 	for(sidtab = cfg.sidtab; sidtab != NULL && strcmp(label, sidtab->label) != 0; sidtab = sidtab->next) { ; }
 
 	if(sidtab == NULL)
 	{
+		if(webif_deny_readonly(vars))
+		{
+#ifdef CS_CACHEEX_AIO
+			return tpl_getTpl(vars, "SERVICEEDITAIO");
+#else
+			return tpl_getTpl(vars, "SERVICEEDIT");
+#endif
+		}
 		sidtab_count = 0;
 		for(ptr = cfg.sidtab; ptr != NULL; ptr = ptr->next)
 		{
@@ -6945,7 +7005,7 @@ static char *send_oscam_services_edit(struct templatevars * vars, struct uripara
 		if(write_services() != 0) { tpl_addMsg(vars, "Writing services to disk failed!"); }
 	}
 
-	if(strcmp(getParam(params, "action"), "Save") == 0)
+	if(strcmp(getParam(params, "action"), "Save") == 0 && !webif_deny_readonly(vars))
 	{
 		for(i = 0; i < (*params).paramcount; i++)
 		{
@@ -7135,8 +7195,13 @@ static char *send_oscam_services(struct templatevars * vars, struct uriparams * 
 	return tpl_getTpl(vars, "SERVICECONFIGLIST");
 }
 
-static char *send_oscam_savetpls(struct templatevars * vars)
+static char *send_oscam_savetpls(struct templatevars * vars, FILE * f, char *extraheader)
 {
+	if(cfg.http_readonly)
+	{
+		send_error(f, 403, "Forbidden", extraheader, "WebIf is in readonly mode.", 0);
+		return "1";
+	}
 	if(cfg.http_tpl)
 	{
 		tpl_printf(vars, TPLADD, "CNT", "%d", tpl_saveIncludedTpls(cfg.http_tpl));
@@ -7149,7 +7214,21 @@ static char *send_oscam_savetpls(struct templatevars * vars)
 static char *send_oscam_shutdown(struct templatevars * vars, FILE * f, struct uriparams * params, int8_t apicall, int8_t *keepalive, char *extraheader)
 {
 	if(!apicall) { setActiveMenu(vars, MNU_SHUTDOWN); }
-	if(strcmp(strtolower(getParam(params, "action")), "shutdown") == 0)
+	char *action = strtolower(getParam(params, "action"));
+	if(strcmp(action, "shutdown") == 0 || strcmp(action, "restart") == 0)
+	{
+		if(cfg.http_readonly)
+		{
+			if(apicall)
+			{
+				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "webif readonly mode");
+				return tpl_getTpl(vars, "APIERROR");
+			}
+			send_error(f, 403, "Forbidden", extraheader, "WebIf is in readonly mode.", 0);
+			return "1";
+		}
+	}
+	if(strcmp(action, "shutdown") == 0)
 	{
 		*keepalive = 0;
 		if(!apicall)
@@ -7178,7 +7257,7 @@ static char *send_oscam_shutdown(struct templatevars * vars, FILE * f, struct ur
 			{ return tpl_getTpl(vars, "APICONFIRMATION"); }
 
 	}
-	else if(strcmp(strtolower(getParam(params, "action")), "restart") == 0)
+	else if(strcmp(action, "restart") == 0)
 	{
 		*keepalive = 0;
 		if(!apicall)
@@ -7484,7 +7563,7 @@ static char *send_oscam_scanusb(struct templatevars * vars)
 static void webif_process_logfile(struct templatevars * vars, struct uriparams * params, char *targetfile, size_t targetfile_len)
 {
 	snprintf(targetfile, targetfile_len, "%s", cfg.logfile);
-	if(strcmp(getParam(params, "clear"), "logfile") == 0)
+	if(strcmp(getParam(params, "clear"), "logfile") == 0 && !webif_deny_readonly(vars))
 	{
 		if(cs_strlen(targetfile) > 0)
 		{
@@ -7547,7 +7626,7 @@ static void webif_process_logfile(struct templatevars * vars, struct uriparams *
 static void webif_process_userfile(struct templatevars * vars, struct uriparams * params, char *targetfile, size_t targetfile_len)
 {
 	snprintf(targetfile, targetfile_len, "%s", cfg.usrfile);
-	if(strcmp(getParam(params, "clear"), "usrfile") == 0)
+	if(strcmp(getParam(params, "clear"), "usrfile") == 0 && !webif_deny_readonly(vars))
 	{
 		if(cs_strlen(targetfile) > 0)
 		{
@@ -7680,15 +7759,15 @@ static char *send_oscam_files(struct templatevars * vars, struct uriparams * par
 	}
 
 	char *stoplog = getParam(params, "stoplog");
-	if(cs_strlen(stoplog) > 0)
+	if(cs_strlen(stoplog) > 0 && !webif_deny_readonly(vars))
 		{ cs_disable_log(atoi(stoplog)); }
 
 	char *stopusrlog = getParam(params, "stopusrlog");
-	if(cs_strlen(stopusrlog) > 0)
+	if(cs_strlen(stopusrlog) > 0 && !webif_deny_readonly(vars))
 		{ cfg.disableuserfile = atoi(stopusrlog); }
 
 	char *debuglvl = getParam(params, "debug");
-	if(cs_strlen(debuglvl) > 0)
+	if(cs_strlen(debuglvl) > 0 && !webif_deny_readonly(vars))
 	{
 #ifndef WITH_DEBUG
 		cs_log("*** Warning: Debug Support not compiled in ***");
@@ -7708,7 +7787,6 @@ static char *send_oscam_files(struct templatevars * vars, struct uriparams * par
 		{
 			if(!apicall) { setActiveSubMenu(vars, entry->menu_id); }
 			menu_id = entry->menu_id;
-			tpl_addVar(vars, TPLADD, "APIWRITABLE", writable ? "1" : "0");
 			switch(entry->type)
 			{
 			case FTYPE_CONFIG:
@@ -7735,6 +7813,7 @@ static char *send_oscam_files(struct templatevars * vars, struct uriparams * par
 #endif
 				break;
 			}
+			tpl_addVar(vars, TPLADD, "APIWRITABLE", (writable && !cfg.http_readonly) ? "1" : "0");
 			tpl_addVar(vars, TPLADD, "APIFILENAME", entry->file);
 			break;
 		}
@@ -7747,7 +7826,7 @@ static char *send_oscam_files(struct templatevars * vars, struct uriparams * par
 
 	if(!strstr(targetfile, "/dev/"))
 	{
-		if(strcmp(getParam(params, "action"), "Save") == 0)
+		if(strcmp(getParam(params, "action"), "Save") == 0 && !webif_deny_readonly(vars) && writable)
 		{
 			if((cs_strlen(targetfile) > 0) /*&& (file_exists(targetfile) == 1)*/)
 			{
@@ -7846,7 +7925,7 @@ static char *send_oscam_failban(struct templatevars * vars, struct uriparams * p
 
 	if(!apicall) { setActiveMenu(vars, MNU_FAILBAN); }
 
-	if(strcmp(getParam(params, "action"), "delete") == 0)
+	if(strcmp(getParam(params, "action"), "delete") == 0 && !webif_deny_readonly(vars))
 	{
 		if(strcmp(getParam(params, "intip"), "all") == 0)
 		{
@@ -8087,6 +8166,9 @@ static char *send_oscam_EMM_running(struct templatevars * vars, struct uriparams
 	tpl_addVar(vars, TPLADD, "READER", getParam(params, "label"));
 	tpl_addVar(vars, TPLADD, "FNAME", getParam(params, "emmfile"));
 
+	if(webif_deny_readonly(vars))
+		{ return tpl_getTpl(vars, "EMM_RUNNING"); }
+
 	rdr = get_reader_by_label(getParam(params, "label"));
 	if(rdr)
 	{
@@ -8241,11 +8323,11 @@ static char *send_oscam_EMM(struct templatevars * vars, struct uriparams * param
 				{
 					snprintf(tmpstr, sizeof(tmpstr), "LINE_%d", emm_d);
 					tpl_printf(vars, TPLAPPEND, emm_names[i], "<a class=\"tosingleemm\" href=\"#\">%s</a>\n", tpl_getVar(vars, tmpstr));
-					if(sb.st_size>emm_max_size[i]*1024) { tpl_printf(vars, TPLAPPEND, "EMM_TMP", "%s\n", tpl_getVar(vars, tmpstr)); }
+					if(sb.st_size > emm_max_size[i]*1024 && !cfg.http_readonly) { tpl_printf(vars, TPLAPPEND, "EMM_TMP", "%s\n", tpl_getVar(vars, tmpstr)); }
 					tpl_addVar(vars, TPLADD, tmpstr, "");
 				}
 
-				if(sb.st_size>emm_max_size[i]*1024)
+				if(sb.st_size > emm_max_size[i]*1024 && !cfg.http_readonly)
 				{
 					char orgfile[268];
 					int f=0;
@@ -8344,7 +8426,7 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 
 	if(!apicall)
 	{
-		if(strcmp(getParam(params, "action"), "resetallcacheexstats") == 0)
+		if(strcmp(getParam(params, "action"), "resetallcacheexstats") == 0 && !webif_deny_readonly(vars))
 		{
 			cacheex_clear_all_stats();
 		}
@@ -8908,6 +8990,11 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 #ifdef READER_VIDEOGUARD
 	else if(strcmp(getParam(params, "part"), "sendcmd") == 0)
 	{
+		if(cfg.http_readonly)
+		{
+			tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "API is in readonly mode");
+			return tpl_getTpl(vars, "APIERROR");
+		}
 		if(strcmp(getParam(params, "label"), ""))
 		{
 			struct s_reader *rdr = get_reader_by_label(getParam(params, "label"));
@@ -9188,6 +9275,16 @@ static char *send_oscam_ghttp(struct templatevars * vars, struct uriparams * par
 {
 	if(strcmp(strtolower(getParam(params, "action")), "autoconf") == 0)
 	{
+		if(cfg.http_readonly)
+		{
+			if(apicall)
+			{
+				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "API is in readonly mode");
+				return tpl_getTpl(vars, "APIERROR");
+			}
+			webif_deny_readonly(vars);
+			return tpl_getTpl(vars, "PREAUTOCONF");
+		}
 		if(!apicall)
 		{
 			bool missing = false;
@@ -9990,7 +10087,7 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 				result = send_oscam_services_edit(vars, &params);
 				break;
 			case WEBIF_PAGE_SAVETEMPLATES:
-				result = send_oscam_savetpls(vars);
+				result = send_oscam_savetpls(vars, f, extraheader);
 				break;
 			case WEBIF_PAGE_SHUTDOWN:
 				result = send_oscam_shutdown(vars, f, &params, 0, keepalive, extraheader);
