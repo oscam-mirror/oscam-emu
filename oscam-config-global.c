@@ -1449,7 +1449,7 @@ int32_t init_config(void)
 
 	if(config_enabled(WEBIF))
 	{
-		fp = open_config_file(cs_conf);
+		fp = open_config_file_optional_or_die(cs_conf);
 	}
 	else
 	{

@@ -677,6 +677,25 @@ static void webif_save_config(char *section, struct templatevars *vars, struct u
 		{ return; }
 	int i;
 	int cnt = (*params).paramcount;
+	if(streq(section, "webif"))
+	{
+		bool new_has_user = (cfg.http_user != NULL);
+		bool new_has_pwd = (cfg.http_pwd != NULL);
+		for(i = 0; i < cnt; i++)
+		{
+			char *token = (*params).params[i];
+			char *value = (*params).values[i];
+			if(streq(token, "httpuser"))
+				{ new_has_user = (cs_strlen(trim(value)) > 0); }
+			else if(streq(token, "httppwd"))
+				{ new_has_pwd = (cs_strlen(trim(value)) > 0); }
+		}
+		if(new_has_user != new_has_pwd)
+		{
+			tpl_addMsg(vars, "ERROR: Both httpuser and httppwd must be set together (or both left empty). Configuration was not saved.");
+			return;
+		}
+	}
 	for(i = 0; i < cnt; i++)
 	{
 		char *token = (*params).params[i];
@@ -9816,7 +9835,16 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 
 		parseParams(&params, pch);
 
-		if(!cfg.http_user || !cfg.http_pwd)
+		bool has_user = (cfg.http_user != NULL);
+		bool has_pwd = (cfg.http_pwd != NULL);
+		if(has_user != has_pwd)
+		{
+			cs_log("WebIf: access denied for %s - incomplete HTTP credentials (both httpuser and httppwd must be set)", cs_inet_ntoa(addr));
+			send_error(f, 403, "Forbidden", NULL, "Access denied.", 0);
+			NULLFREE(filebuf);
+			return 0;
+		}
+		if(!has_user && !has_pwd)
 			{ authok = 1; }
 
 		for(str1 = strtok_r(tmp, "\n", &saveptr1); str1; str1 = strtok_r(NULL, "\n", &saveptr1))
@@ -9859,7 +9887,7 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 			}
 		}
 
-		if(cfg.http_user && cfg.http_pwd)
+		if(has_user && has_pwd)
 		{
 			if (!authok || cs_strlen(opaque) != MD5_DIGEST_LENGTH * 2)
 			{
@@ -10587,6 +10615,12 @@ void webif_init(void)
 	if(cfg.http_port == 0)
 	{
 		cs_log("http disabled");
+		return;
+	}
+
+	if((cfg.http_user != NULL) != (cfg.http_pwd != NULL))
+	{
+		cs_log("HTTP Server: ERROR: incomplete HTTP credentials (both httpuser and httppwd must be set). Not starting HTTP!");
 		return;
 	}
 
