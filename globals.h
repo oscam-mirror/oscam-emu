@@ -372,7 +372,7 @@
 #define WIKI_URL				"https://git.streamboard.info/common/oscam/-/wikis"
 #define BOARD_URL				"https://board.streamboard.tv"
 #ifndef CS_VERSION
-#define CS_VERSION				"2.26.12-12023"
+#define CS_VERSION				"2.26.12-12024"
 #endif
 #ifndef CS_GIT_COMMIT
 #define CS_GIT_COMMIT			"a2b4c6d8"
@@ -1148,6 +1148,9 @@ struct s_ecm_answer
 	struct s_ecm_answer *pending;
 	struct s_ecm_answer *pending_next;
 	bool is_pending;
+#ifdef CS_CACHEEX_AIO
+	uint8_t			localgenerated;
+#endif
 };
 
 struct s_acasc_shm
