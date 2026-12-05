@@ -372,7 +372,7 @@
 #define WIKI_URL				"https://git.streamboard.info/common/oscam/-/wikis"
 #define BOARD_URL				"https://board.streamboard.tv"
 #ifndef CS_VERSION
-#define CS_VERSION				"2.26.12-12017"
+#define CS_VERSION				"2.26.12-12018"
 #endif
 #ifndef CS_GIT_COMMIT
 #define CS_GIT_COMMIT			"a2b4c6d8"
@@ -2563,7 +2563,7 @@ struct s_config
 #ifdef CS_CACHEEX_AIO
 	CAIDVALUETAB	cacheex_nopushafter_tab;
 	uint8_t			waittime_block_start;
-	uint16_t		waittime_block_time;
+	int32_t			waittime_block_time;
 #endif
 	CECSP			csp;							// CSP Settings
 	uint8_t			cacheex_enable_stats;			// enable stats
