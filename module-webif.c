@@ -2220,7 +2220,7 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 
 					if(rdr->cacheex.feature_bitfield & 32)
 						tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", webif_encode_value(vars, rdr->cacheex.aio_version, apicall));
-					else if(cl->reader->cacheex.feature_bitfield)
+					else
 						tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", "[cx-aio < 9.2.3]");
 				}
 				else
