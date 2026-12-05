@@ -10,9 +10,7 @@
 #include "oscam-config.h"
 #include "oscam-net.h"
 #include "oscam-string.h"
-#ifdef CS_CACHEEX_AIO
 #include "module-cacheex.h"
-#endif
 #define cs_conf "oscam.conf"
 
 #define DEFAULT_HTTP_PORT 8888

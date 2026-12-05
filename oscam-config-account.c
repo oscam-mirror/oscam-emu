@@ -11,9 +11,7 @@
 #include "oscam-garbage.h"
 #include "oscam-lock.h"
 #include "oscam-string.h"
-#ifdef CS_CACHEEX_AIO
 #include "module-cacheex.h"
-#endif
 #define cs_user "oscam.user"
 
 static void account_tosleep_fn(const char *token, char *value, void *setting, FILE *f)
