@@ -2700,7 +2700,7 @@ int32_t write_ecm_answer(struct s_reader *reader, ECM_REQUEST *er, int8_t rc, ui
 #ifdef CS_CACHEEX_AIO
 			int32_t ecmtime = ea->ecm_time;
 
-			if(er->cacheex_wait_time_expired && er->cacheex_wait_time)
+			if(!cacheex_reader(reader) && er->cacheex_wait_time_expired && er->cacheex_wait_time)
 				ecmtime = ea->ecm_time + er->cacheex_wait_time;
 #endif
 			add_cache_from_reader(er, reader, er->csp_hash, er->ecmd5, ea->cw, er->caid, er->prid, er->srvid
@@ -2953,6 +2953,8 @@ void write_ecm_answer_fromcache(struct s_write_from_cache *wfc)
 			if(er->localgenerated)
 			{
 				er->client->cwcacheexpushlg++;
+				if(er->client->account)
+					{ er->client->account->cwcacheexpushlg++; }
 				first_client->cwcacheexpushlg++;
 			}
 #endif
