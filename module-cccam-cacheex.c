@@ -1518,9 +1518,15 @@ void cc_cacheex_push_in(struct s_client *cl, uint8_t *buf, int32_t buflen)
 	{
 		bool filter_mismatch;
 		cacheex_filter_rdlock();
-		filter_mismatch = (cl->reader->cacheex.filter_caidtab.cevnum > 0 && !chk_csp_ctab(er, &cl->reader->cacheex.filter_caidtab)) // reader cacheex_ecm_filter not matching if set
-			|| (cl->reader->cacheex.filter_caidtab.cevnum == 0 && (cl->reader->cacheex.feature_bitfield & 4) && cfg.cacheex_filter_caidtab_aio.cevnum > 0 && !chk_csp_ctab(er, &cfg.cacheex_filter_caidtab_aio)) // global cacheex_ecm_filter_aio not matching if set
-			|| (cl->reader->cacheex.filter_caidtab.cevnum == 0 && cfg.cacheex_filter_caidtab_aio.cevnum == 0 && cfg.cacheex_filter_caidtab.cevnum > 0 && !chk_csp_ctab(er, &cfg.cacheex_filter_caidtab)); // global cacheex_ecm_filter not matching if set
+		CECSPVALUETAB *filter = &cl->reader->cacheex.filter_caidtab;
+		if(filter->cevnum == 0)
+		{
+			if((cl->reader->cacheex.feature_bitfield & 4) && cfg.cacheex_filter_caidtab_aio.cevnum > 0)
+				{ filter = &cfg.cacheex_filter_caidtab_aio; }
+			else
+				{ filter = &cfg.cacheex_filter_caidtab; }
+		}
+		filter_mismatch = (filter->cevnum > 0 && !chk_csp_ctab(er, filter));
 		cacheex_filter_unlock();
 		if(filter_mismatch)
 		{
@@ -1537,9 +1543,15 @@ void cc_cacheex_push_in(struct s_client *cl, uint8_t *buf, int32_t buflen)
 	{
 		bool filter_mismatch;
 		cacheex_filter_rdlock();
-		filter_mismatch = (cl->account->cacheex.filter_caidtab.cevnum > 0 && !chk_csp_ctab(er, &cl->account->cacheex.filter_caidtab)) // account cacheex_ecm_filter not matching if set
-			|| (cl->account->cacheex.filter_caidtab.cevnum == 0 && (cl->account->cacheex.feature_bitfield & 4) && cfg.cacheex_filter_caidtab_aio.cevnum > 0 && !chk_csp_ctab(er, &cfg.cacheex_filter_caidtab_aio)) // global cacheex_ecm_filter_aio not matching if set
-			|| (cl->account->cacheex.filter_caidtab.cevnum == 0 && cfg.cacheex_filter_caidtab_aio.cevnum == 0 && cfg.cacheex_filter_caidtab.cevnum > 0 && !chk_csp_ctab(er, &cfg.cacheex_filter_caidtab)); // global cacheex_ecm_filter not matching if set
+		CECSPVALUETAB *filter = &cl->account->cacheex.filter_caidtab;
+		if(filter->cevnum == 0)
+		{
+			if((cl->account->cacheex.feature_bitfield & 4) && cfg.cacheex_filter_caidtab_aio.cevnum > 0)
+				{ filter = &cfg.cacheex_filter_caidtab_aio; }
+			else
+				{ filter = &cfg.cacheex_filter_caidtab; }
+		}
+		filter_mismatch = (filter->cevnum > 0 && !chk_csp_ctab(er, filter));
 		cacheex_filter_unlock();
 		if(filter_mismatch)
 		{
