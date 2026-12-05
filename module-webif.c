@@ -1078,7 +1078,9 @@ static char *send_oscam_config_cache(struct templatevars *vars, struct uriparams
 	free_mk_t(value);
 
 #ifdef CS_CACHEEX_AIO
+	cacheex_filter_rdlock();
 	value = mk_t_caidvaluetab(&cfg.cacheex_nopushafter_tab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "CACHEEXNOPUSHAFTER", value);
 	free_mk_t(value);
 #endif
@@ -1100,7 +1102,9 @@ static char *send_oscam_config_cache(struct templatevars *vars, struct uriparams
 
 	tpl_addVar(vars, TPLADD, "LOCALGENERATEDONLYCHECKED", (cfg.cacheex_localgenerated_only == 1) ? "checked" : "");
 
+	cacheex_filter_rdlock();
 	value = mk_t_ftab(&cfg.cacheex_lg_only_tab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "LGONLYTAB", value);
 	free_mk_t(value);
 
@@ -1108,15 +1112,21 @@ static char *send_oscam_config_cache(struct templatevars *vars, struct uriparams
 
 	tpl_addVar(vars, TPLADD, "LGONLYINAIOONLYCHECKED", (cfg.cacheex_lg_only_in_aio_only == 1) ? "checked" : "");
 
+	cacheex_filter_rdlock();
 	value = mk_t_ftab(&cfg.cacheex_lg_only_in_tab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "LGONLYINTAB", value);
 	free_mk_t(value);
 
+	cacheex_filter_rdlock();
 	value = mk_t_cacheex_hitvaluetab(&cfg.cacheex_filter_caidtab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "CACHEEXECMFILTER", value);
 	free_mk_t(value);
 
+	cacheex_filter_rdlock();
 	value = mk_t_cacheex_hitvaluetab(&cfg.cacheex_filter_caidtab_aio);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "CACHEEXECMFILTERAIO", value);
 	free_mk_t(value);
 #endif
@@ -1127,7 +1137,9 @@ static char *send_oscam_config_cache(struct templatevars *vars, struct uriparams
 	if(IP_ISSET(cfg.csp_srvip))
 		{ tpl_addVar(vars, TPLAPPEND, "SERVERIP", cs_inet_ntoa(cfg.csp_srvip)); }
 
+	cacheex_filter_rdlock();
 	value = mk_t_cacheex_hitvaluetab(&cfg.csp.filter_caidtab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "CSP_ECM_FILTER", value);
 	free_mk_t(value);
 
@@ -2731,7 +2743,9 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 #ifdef CS_CACHEEX_AIO
 	tpl_printf(vars, TPLADD, "CACHEEX_MAXHOP_LG", "%d", rdr->cacheex.maxhop_lg);
 #endif
+	cacheex_filter_rdlock();
 	value = mk_t_cacheex_hitvaluetab(&rdr->cacheex.filter_caidtab);
+	cacheex_filter_unlock();
 	//if (cs_strlen(value) > 0)
 	tpl_printf(vars, TPLADD, "CACHEEX_ECM_FILTER", "%s", value);
 	free_mk_t(value);
@@ -2748,7 +2762,9 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 	tpl_addVar(vars, TPLADD, "LGONLYREMOTESETTINGSCHECKED", (rdr->cacheex.lg_only_remote_settings == 1) ? "checked" : "");
 	tpl_addVar(vars, TPLADD, "LOCALGENERATEDONLYCHECKED", (rdr->cacheex.localgenerated_only == 1) ? "checked" : "");
 
+	cacheex_filter_rdlock();
 	value = mk_t_ftab(&rdr->cacheex.lg_only_tab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "LGONLYTAB", value);
 	free_mk_t(value);
 
@@ -2756,11 +2772,15 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 
 	tpl_addVar(vars, TPLADD, "LGONLYINAIOONLYCHECKED", (rdr->cacheex.lg_only_in_aio_only == 1) ? "checked" : "");
 
+	cacheex_filter_rdlock();
 	value = mk_t_ftab(&rdr->cacheex.lg_only_in_tab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "LGONLYINTAB", value);
 	free_mk_t(value);
 
+	cacheex_filter_rdlock();
 	value = mk_t_caidvaluetab(&rdr->cacheex.cacheex_nopushafter_tab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "CACHEEXNOPUSHAFTER", value);
 	free_mk_t(value);
 #endif
@@ -4140,7 +4160,9 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 	tpl_printf(vars, TPLADD, "CACHEEX_MAXHOP_LG", "%d", account->cacheex.maxhop_lg);
 #endif
 
+	cacheex_filter_rdlock();
 	value = mk_t_cacheex_hitvaluetab(&account->cacheex.filter_caidtab);
+	cacheex_filter_unlock();
 	//if (cs_strlen(value) > 0)
 	tpl_printf(vars, TPLADD, "CACHEEX_ECM_FILTER", "%s", value);
 	free_mk_t(value);
@@ -4157,7 +4179,9 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 	tpl_addVar(vars, TPLADD, "LGONLYREMOTESETTINGSCHECKED", (account->cacheex.lg_only_remote_settings == 1) ? "checked" : "");
 	tpl_addVar(vars, TPLADD, "LOCALGENERATEDONLYCHECKED", (account->cacheex.localgenerated_only == 1) ? "checked" : "");
 
+	cacheex_filter_rdlock();
 	value = mk_t_ftab(&account->cacheex.lg_only_tab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "LGONLYTAB", value);
 	free_mk_t(value);
 
@@ -4165,11 +4189,15 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 
 	tpl_addVar(vars, TPLADD, "LGONLYINAIOONLYCHECKED", (account->cacheex.lg_only_in_aio_only == 1) ? "checked" : "");
 
+	cacheex_filter_rdlock();
 	value = mk_t_ftab(&account->cacheex.lg_only_in_tab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "LGONLYINTAB", value);
 	free_mk_t(value);
 
+	cacheex_filter_rdlock();
 	value = mk_t_caidvaluetab(&account->cacheex.cacheex_nopushafter_tab);
+	cacheex_filter_unlock();
 	tpl_addVar(vars, TPLADD, "CACHEEXNOPUSHAFTER", value);
 	free_mk_t(value);
 #endif
