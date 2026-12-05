@@ -830,8 +830,12 @@ function updateReaderpage(data) {
 		}
 		if (!is_nopoll('readercol2')) {
 			if (data.oscam.piconenabled == "1" && item.protoicon) {
-				$(uid + " td.readercol2").html('<img class="protoicon" title="Protocol ' + item.protocol + ' ' +
-					 item.prototitle + '" alt="IC_' + item.protoicon + '" src="image?i=IC_' + item.protoicon + '">');
+				$(uid + " td.readercol2").empty().append($('<img>', {
+					'class': 'protoicon',
+					'title': 'Protocol ' + item.protocol + ' ' + item.prototitle,
+					'alt': 'IC_' + item.protoicon,
+					'src': 'image?i=IC_' + item.protoicon
+				}));
 			} else {
 				$(uid + " td.readercol2").text(item.protocol);
 			}
@@ -1187,8 +1191,12 @@ function updateStatuspage(data) {
 
 			if (!is_nopoll('statuscol9')) {
 				if (data.oscam.piconenabled == "1" && item.protoicon) {
-					$(uid + " > td.statuscol9").append('<img class="protoicon" title="Protocol ' + item.protocol + ' ' +
-						item.protocolext + '" alt="IC_' + item.protoicon + '" src="image?i=IC_' + item.protoicon + '">');
+					$(uid + " > td.statuscol9").append($('<img>', {
+						'class': 'protoicon',
+						'title': 'Protocol ' + item.protocol + ' ' + item.protocolext,
+						'alt': 'IC_' + item.protoicon,
+						'src': 'image?i=IC_' + item.protoicon
+					}));
 				} else {
 					$(uid + " > td.statuscol9").attr('title', item.protocolext).text(item.protocol);
 				}
@@ -1201,8 +1209,12 @@ function updateStatuspage(data) {
 		if ($(uid + " > td.statuscol4").text().match('anonymous')) {
 			if (!is_nopoll('statuscol9')) {
 				if (data.oscam.piconenabled == "1" && item.protoicon) {
-					$(uid + " > td.statuscol9").html('<img class="protoicon" title="Protocol ' + item.protocol + ' ' +
-						item.protocolext + '" alt="IC_' + item.protoicon + '" src="image?i=IC_' + item.protoicon + '">');
+					$(uid + " > td.statuscol9").empty().append($('<img>', {
+						'class': 'protoicon',
+						'title': 'Protocol ' + item.protocol + ' ' + item.protocolext,
+						'alt': 'IC_' + item.protoicon,
+						'src': 'image?i=IC_' + item.protoicon
+					}));
 				} else {
 					$(uid + " > td.statuscol9").attr('title', item.protocolext).text(item.protocol);
 				}

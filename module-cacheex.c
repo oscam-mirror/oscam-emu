@@ -29,6 +29,23 @@ extern uint8_t camd35_node_id[8];
 
 uint8_t cacheex_peer_id[8];
 
+static pthread_rwlock_t cacheex_filter_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+void cacheex_filter_rdlock(void)
+{
+	SAFE_RWLOCK_RDLOCK(&cacheex_filter_lock);
+}
+
+void cacheex_filter_wrlock(void)
+{
+	SAFE_RWLOCK_WRLOCK(&cacheex_filter_lock);
+}
+
+void cacheex_filter_unlock(void)
+{
+	SAFE_RWLOCK_UNLOCK(&cacheex_filter_lock);
+}
+
 extern CS_MUTEX_LOCK ecm_pushed_deleted_lock;
 extern struct ecm_request_t	*ecm_pushed_deleted;
 extern CS_MUTEX_LOCK ecmcache_lock;
@@ -262,6 +279,11 @@ static int32_t cacheex_ecm_hash_calc(uint8_t *buf, int32_t n)
 
 void cacheex_update_hash(ECM_REQUEST *er)
 {
+	if(er->ecmlen <= 3 || er->ecmlen > MAX_ECM_SIZE)
+	{
+		er->csp_hash = 0;
+		return;
+	}
 	er->csp_hash = cacheex_ecm_hash_calc(er->ecm + 3, er->ecmlen - 3);
 }
 
@@ -448,7 +470,11 @@ int32_t cacheex_add_stats(struct s_client *cl, uint16_t caid, uint16_t srvid, ui
 
 	// create list if doesn't exist
 	if(!cl->ll_cacheex_stats)
-		{ cl->ll_cacheex_stats = ll_create("ll_cacheex_stats"); }
+	{
+		cl->ll_cacheex_stats = ll_create("ll_cacheex_stats");
+		if(!cl->ll_cacheex_stats)
+			{ return 0; }
+	}
 
 	time_t now = time((time_t *)0);
 	LL_ITER itr = ll_iter_create(cl->ll_cacheex_stats);
@@ -647,7 +673,11 @@ void cacheex_cache_push(ECM_REQUEST *er)
 						&& chk_ctab(er->caid, &cl->ctab)                                        // Caid-check
 						&& (!checkECMD5(er) || chk_ident_filter(er->caid, er->prid, &cl->ftab)) // Ident-check (not for csp: prid=0 always!)
 						&& chk_srvid(cl, er)                                                    // Service-check
-						&& chk_csp_ctab(er, &cl->account->cacheex.filter_caidtab)               // cacheex_ecm_filter
+				)
+				{
+					bool filter_ok;
+					cacheex_filter_rdlock();
+					filter_ok = chk_csp_ctab(er, &cl->account->cacheex.filter_caidtab)              // cacheex_ecm_filter
 #ifdef CS_CACHEEX_AIO
 						&& (er->localgenerated 													//  lg-flag-check
 						|| chk_srvid_localgenerated_only_exception(er)	 						//		lg-only-service-exception
@@ -662,9 +692,12 @@ void cacheex_cache_push(ECM_REQUEST *er)
 						&& (chk_cwcheck(er, cl->account->cacheex.cw_check_for_push))			// check cw_check-counter if enabled
 						&& chk_nopushafter(er->caid, &cl->account->cacheex.cacheex_nopushafter_tab, er->ecm_time) // no push after check
 #endif
-				)
-				{
-					cacheex_cache_push_to_client(cl, er);
+					;
+					cacheex_filter_unlock();
+					if(filter_ok)
+					{
+						cacheex_cache_push_to_client(cl, er);
+					}
 				}
 			}
 		}
@@ -693,7 +726,11 @@ void cacheex_cache_push(ECM_REQUEST *er)
 					&& chk_ctab(er->caid, &rdr->ctab)                                        // Caid-check
 					&& (!checkECMD5(er) || chk_ident_filter(er->caid, er->prid, &rdr->ftab)) // Ident-check (not for csp: prid=0 always!)
 					&& chk_srvid(cl, er)                                                     // Service-check
-					&& chk_csp_ctab(er, &rdr->cacheex.filter_caidtab)                        // cacheex_ecm_filter
+			)
+			{
+				bool filter_ok;
+				cacheex_filter_rdlock();
+				filter_ok = chk_csp_ctab(er, &rdr->cacheex.filter_caidtab)                           // cacheex_ecm_filter
 #ifdef CS_CACHEEX_AIO
 					&& (er->localgenerated 													//  lg-only-check
 						|| chk_srvid_localgenerated_only_exception(er)	 					//		service-exception
@@ -706,11 +743,14 @@ void cacheex_cache_push(ECM_REQUEST *er)
 						)
 					)
 					&& (chk_cwcheck(er, rdr->cacheex.cw_check_for_push))                     // check cw_check-counter if enabled
-					&& chk_nopushafter(er->caid, &rdr->cacheex.cacheex_nopushafter_tab, er->ecm_time)
+					&& chk_nopushafter(er->caid, &rdr->cacheex.cacheex_nopushafter_tab, er->ecm_time) // no push after check
 #endif
-			) // no push after check
-			{
-				cacheex_cache_push_to_client(cl, er);
+				;
+				cacheex_filter_unlock();
+				if(filter_ok)
+				{
+					cacheex_cache_push_to_client(cl, er);
+				}
 			}
 		}
 	}
@@ -877,7 +917,7 @@ static int32_t cacheex_add_to_cache_int(struct s_client *cl, ECM_REQUEST *er, in
 #ifdef CS_CACHEEX_AIO
 	if(caid_is_videoguard(er->caid))
 	{
-		if(cl->typ == 'p' && chk_if_ignore_checksum(er, &cl->reader->disablecrccws_only_for) && !chk_srvid_disablecrccws_only_for_exception(er))
+		if(cl->typ == 'p' && cl->reader && chk_if_ignore_checksum(er, &cl->reader->disablecrccws_only_for) && !chk_srvid_disablecrccws_only_for_exception(er))
 		{
 			if(check_nds_cwex(er))
 			{
@@ -899,13 +939,13 @@ static int32_t cacheex_add_to_cache_int(struct s_client *cl, ECM_REQUEST *er, in
 						uint8_t remotenodeid[8];
 						cacheex_get_srcnodeid(er, remotenodeid);
 
-						cs_log_dbg(D_CACHEEX, "Probably got pushed bad CW from cacheex reader: %s, caid %04X, srvid %04X, lg: %i, hop: %i, src-nodeid %" PRIu64 "X", cl->reader->label, er->caid, er->srvid, er->localgenerated, ll_count(er->csp_lastnodes), er->csp_lastnodes ? cacheex_node_id(remotenodeid): 0);
+						cs_log_dbg(D_CACHEEX, "Probably got pushed bad CW from cacheex reader: %s, caid %04X, srvid %04X, lg: %i, hop: %i, src-nodeid %" PRIu64 "X", cl->reader ? cl->reader->label : "-", er->caid, er->srvid, er->localgenerated, ll_count(er->csp_lastnodes), er->csp_lastnodes ? cacheex_node_id(remotenodeid): 0);
 					}
 				}
 			}
 		}
 
-		if(cl->typ == 'c' && chk_if_ignore_checksum(er, &cl->account->disablecrccacheex_only_for) && !chk_srvid_disablecrccws_only_for_exception(er))
+		if(cl->typ == 'c' && cl->account && chk_if_ignore_checksum(er, &cl->account->disablecrccacheex_only_for) && !chk_srvid_disablecrccws_only_for_exception(er))
 		{
 			if(check_nds_cwex(er))
 			{
@@ -1431,61 +1471,50 @@ void cacheex_timeout(ECM_REQUEST *er)
 #ifdef CS_CACHEEX_AIO
 char* cxaio_ftab_to_buf(FTAB *lg_only_ftab)
 {
-	int32_t i, k, l = 0, strncat_sz = 0;
+	int32_t i, k;
+	size_t total = 0, pos = 0;
 	char *ret;
-	char caid[5];
-	char provid[7];
-	char nprids[3];
+
+	if(!lg_only_ftab || lg_only_ftab->nfilts <= 0)
+		{ return NULL; }
 
 	// get size of return-val
 	for(i = 0; i < lg_only_ftab->nfilts; i++)
 	{
-		l += 4; // caid
-		l += 2; // nprid-counter
-		l += 6 * lg_only_ftab->filts[i].nprids; // prid/s
+		int32_t nprids = lg_only_ftab->filts[i].nprids;
+		if(nprids < 0)
+			{ nprids = 0; }
+		else if(nprids > CS_MAXPROV)
+			{ nprids = CS_MAXPROV; }
 
-		if(!lg_only_ftab->filts[i].nprids)
-		{
-			l += 6;
-		}
+		total += 4; // caid
+		total += 2; // nprid-counter
+		total += 6 * (size_t)(nprids ? nprids : 1); // prid/s
 	}
 
-	if(!cs_malloc(&ret, l * sizeof(char) + sizeof(char))) {
-		return "";
-		}
-
-	strncat_sz += l * sizeof(char) + sizeof(char);
+	if(!cs_malloc(&ret, total + 1))
+		{ return NULL; }
 
 	for(i = 0; i < lg_only_ftab->nfilts; i++)
 	{
-		snprintf(caid, 5, "%04X", lg_only_ftab->filts[i].caid);
-		if (!cs_strncat(ret, caid, strncat_sz)) {
-			cs_log("FIXME!");
-		}
+		int32_t nprids = lg_only_ftab->filts[i].nprids;
+		if(nprids < 0)
+			{ nprids = 0; }
+		else if(nprids > CS_MAXPROV)
+			{ nprids = CS_MAXPROV; }
 
-		if(!lg_only_ftab->filts[i].nprids)
+		pos += (size_t)snprintf(ret + pos, total + 1 - pos, "%04X", lg_only_ftab->filts[i].caid);
+
+		if(!nprids)
 		{
-			if (!cs_strncat(ret, "01", strncat_sz)) {
-				cs_log("FIXME2!");
-			}
-			snprintf(provid, 7, "000000");
-			if (!cs_strncat(ret, provid, strncat_sz)) {
-				cs_log("FIXME3!");
-			}
+			pos += (size_t)snprintf(ret + pos, total + 1 - pos, "01000000");
 		}
 		else
 		{
-			snprintf(nprids, 3, "%02X", lg_only_ftab->filts[i].nprids);
-			if (!cs_strncat(ret, nprids, strncat_sz)) {
-				cs_log("FIXME4!");
-			}
-		}
-
-		for(k = 0; k < lg_only_ftab->filts[i].nprids; k++)
-		{
-			snprintf(provid, 7, "%06X", lg_only_ftab->filts[i].prids[k]);
-			if (!cs_strncat(ret, provid, strncat_sz)) {
-				cs_log("FIXME5!");
+			pos += (size_t)snprintf(ret + pos, total + 1 - pos, "%02X", (unsigned int)nprids);
+			for(k = 0; k < nprids; k++)
+			{
+				pos += (size_t)snprintf(ret + pos, total + 1 - pos, "%06X", lg_only_ftab->filts[i].prids[k]);
 			}
 		}
 	}

@@ -805,11 +805,11 @@ int32_t cc_msg_recv(struct s_client *cl, uint8_t *buf, int32_t maxlen)
 	int32_t size = (buf[2] << 8) | buf[3];
 	if(size) // check if any data is expected in msg
 	{
-		if(size > maxlen)
+		if(size > maxlen - 4)
 		{
 			cs_writeunlock(__func__, &cc->lockcmd);
 			cs_log_dbg(cl->typ == 'c' ? D_CLIENT : D_READER, "%s message too big (size=%d max=%d)",
-						getprefix(), size, maxlen);
+						getprefix(), size, maxlen - 4);
 			return 0;
 		}
 
@@ -3330,7 +3330,7 @@ int32_t cc_parse_msg(struct s_client *cl, uint8_t *buf, int32_t l)
 		{
 			if((l - 4) >= 18)
 			{
-				cc_cacheex_push_in(cl, data);
+				cc_cacheex_push_in(cl, data, l - 4);
 			}
 			break;
 		}
@@ -3364,9 +3364,9 @@ int32_t cc_parse_msg(struct s_client *cl, uint8_t *buf, int32_t l)
 
 		case MSG_CACHE_FEATURE_TRIGGER:
 		{
-			if((l - 4) >= 2)
+			if((l - 4) >= 4)
 			{
-				cc_cacheex_feature_trigger_in(cl, data);
+				cc_cacheex_feature_trigger_in(cl, data, l - 4);
 			}
 			break;
 		}
@@ -4083,6 +4083,11 @@ int32_t cc_recv(struct s_client *cl, uint8_t *buf, int32_t l)
 		return -1;
 	}
 
+	if(l > CC_MAXMSGSIZE)
+	{
+		l = CC_MAXMSGSIZE;
+	}
+
 	n = cc_msg_recv(cl, buf, l); // recv and decrypt msg
 	//cs_log_dump_dbg(D_CLIENT, buf, n, "cccam: received %d bytes from %s", n, remote_txt());
 
@@ -4455,7 +4460,7 @@ int32_t cc_srv_connect(struct s_client *cl)
 	memset(buf, 0, CC_MAXMSGSIZE);
 	i = cc_msg_recv(cl, buf, CC_MAXMSGSIZE - 1);
 
-	if(i < 0)
+	if(i <= 0)
 	{
 		return -1;
 	}

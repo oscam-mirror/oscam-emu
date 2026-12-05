@@ -372,7 +372,7 @@
 #define WIKI_URL				"https://git.streamboard.info/common/oscam/-/wikis"
 #define BOARD_URL				"https://github.com/oscam-mirror/oscam-emu/discussions"
 #ifndef CS_VERSION
-#define CS_VERSION				"2.26.12-11996"
+#define CS_VERSION				"2.26.12-12022"
 #endif
 #ifndef CS_GIT_COMMIT
 #define CS_GIT_COMMIT			"a2b4c6d8"
@@ -1938,8 +1938,10 @@ struct s_reader										// contains device info, reader info and card info
 	int32_t			maxparallel;						// max parallel active services, 0 = unlimited (default)
 	float			parallelfactor;						// zapping tolerance multiplier (default: 2.0)
 	int32_t			paralleltimeout;					// timeout buffer in ms after expected ECM (default: 1000)
-	struct s_parallel_slot	*parallel_slots;			// regular service tracking (size: maxparallel)
-	struct s_parallel_slot	*parallel_slots_prov;		// pending service tracking (size: maxparallel * parallelfactor, rounded)
+	struct s_parallel_slot	*parallel_slots;			// regular service tracking (size: parallel_slots_size)
+	struct s_parallel_slot	*parallel_slots_prov;		// pending service tracking (size: parallel_slots_prov_size)
+	int32_t			parallel_slots_size;				// allocated entries in parallel_slots
+	int32_t			parallel_slots_prov_size;			// allocated entries in parallel_slots_prov
 	LLIST			*blocked_services;					// list of s_blocked_client for dropped services
 	CS_MUTEX_LOCK	parallel_lock;						// lock for parallel_slots access
 	int8_t			parallel_full;						// flag: 1 if reader is at capacity limit
@@ -2583,7 +2585,7 @@ struct s_config
 #ifdef CS_CACHEEX_AIO
 	CAIDVALUETAB	cacheex_nopushafter_tab;
 	uint8_t			waittime_block_start;
-	uint16_t		waittime_block_time;
+	int32_t			waittime_block_time;
 #endif
 	CECSP			csp;							// CSP Settings
 	uint8_t			cacheex_enable_stats;			// enable stats

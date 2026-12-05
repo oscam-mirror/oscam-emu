@@ -59,6 +59,11 @@ static int8_t ecm_cache_init_done = 0;
 
 void free_ecm_cache(void)
 {
+	if(!ecm_cache_init_done)
+		{ return; }
+
+	ecm_cache_cleanup(true);
+	ecm_cache_init_done = 0;
 	deinitialize_hash_table(&ht_ecm_cache);
 	pthread_rwlock_destroy(&ecm_cache_lock);
 }
@@ -66,21 +71,53 @@ void free_ecm_cache(void)
 void init_ecm_cache(void)
 {
 #ifdef CS_CACHEEX
-	if(cfg.cw_cache_size > 0 || cfg.cw_cache_memory > 0)
+	if(ecm_cache_init_done)
+		{ return; }
+
+	if(cfg.ecm_cache_size > 0 || cfg.ecm_cache_memory > 0)
 	{
 		init_hash_table(&ht_ecm_cache, &ll_ecm_cache);
 		if (pthread_rwlock_init(&ecm_cache_lock,NULL) != 0)
-			{ cs_log("Error creating lock ecm_cache_lock!"); }
+		{
+			deinitialize_hash_table(&ht_ecm_cache);
+			cs_log("Error creating lock ecm_cache_lock!");
+		}
 		else
 			{ ecm_cache_init_done = 1; }
 	}
 #endif
 }
 
-static uint8_t time_sort(ECM_CACHE *a, ECM_CACHE *b)
+static size_t ecm_cache_mem_usage(void)
 {
-	if (((int64_t)(a->upd_time.time) * 1000ull + (int64_t) a->upd_time.millitm) == ((int64_t)(b->upd_time.time) * 1000ull + (int64_t) b->upd_time.millitm)) return 0;
-	return (((int64_t)(a->upd_time.time) * 1000ull + (int64_t) a->upd_time.millitm) > ((int64_t)(b->upd_time.time) * 1000ull + (int64_t) b->upd_time.millitm)) ? -1 : 1;
+	size_t count = tommy_hashlin_count(&ht_ecm_cache);
+	return tommy_hashlin_memory_usage(&ht_ecm_cache)
+		+ count * (sizeof(ECM_CACHE) - sizeof(tommy_hashlin_node));
+}
+
+static bool ecm_cache_is_full(void)
+{
+	if(cfg.ecm_cache_size && tommy_hashlin_count(&ht_ecm_cache) >= cfg.ecm_cache_size)
+		{ return true; }
+
+	if(cfg.ecm_cache_memory)
+	{
+		uint64_t mem_limit = (uint64_t)cfg.ecm_cache_memory * 1024ULL * 1024ULL;
+		if((uint64_t)ecm_cache_mem_usage() + sizeof(ECM_CACHE) > mem_limit)
+			{ return true; }
+	}
+
+	return false;
+}
+
+static inline void ecm_cache_touch(ECM_CACHE *ecm_cache)
+{
+	cs_ftime(&ecm_cache->upd_time);
+	if(ecm_cache->ll_node.next != NULL)
+	{
+		remove_elem_list(&ll_ecm_cache, &ecm_cache->ll_node);
+		tommy_list_insert_tail(&ll_ecm_cache, &ecm_cache->ll_node, ecm_cache);
+	}
 }
 
 static int compare_csp_hash_ecmcache(const void *arg, const void *obj)
@@ -99,11 +136,12 @@ void ecm_cache_cleanup(bool force)
 	ECM_CACHE *ecm_cache;
 	node *i, *i_next;
 	uint32_t ll_c = 0;
-	uint32_t ll_ten_percent = (uint)tommy_list_count(&ll_ecm_cache)*0.1; // 10 percent of cache
+	uint32_t count = tommy_hashlin_count(&ht_ecm_cache);
+	uint32_t to_evict = count / 10; // 10 percent of cache
+	if(count > 0 && to_evict == 0)
+		{ to_evict = 1; }
 
-	if(!force)
-		sort_list(&ll_ecm_cache, time_sort);
-
+	// ll_ecm_cache is maintained in LRU order (oldest at head, newest at tail)
 	i = get_first_node_list(&ll_ecm_cache);
 	while(i)
 	{
@@ -118,19 +156,20 @@ void ecm_cache_cleanup(bool force)
 		}
 		if(!force)
 		{
-			++ll_c;
-
-			if(ll_c < ll_ten_percent)
+			if(ll_c < to_evict)
 			{
 				remove_elem_list(&ll_ecm_cache, &ecm_cache->ll_node);
 				remove_elem_hash_table(&ht_ecm_cache, &ecm_cache->ht_node);
 				NULLFREE(ecm_cache);
+				++ll_c;
 			}
-			else{
+			else
+			{
 				break;
 			}
 		}
-		else{
+		else
+		{
 			remove_elem_list(&ll_ecm_cache, &ecm_cache->ll_node);
 			remove_elem_hash_table(&ht_ecm_cache, &ecm_cache->ht_node);
 			NULLFREE(ecm_cache);
@@ -149,11 +188,8 @@ void ecm_cache_cleanup(bool force)
  */
 static inline int32_t get_pending_size(struct s_reader *rdr)
 {
-	// parallelfactor <= 0 means no pending slots (disabled or not configured)
-	if(rdr->parallelfactor <= 0.0f)
-		return 0;
-	int32_t size = (int32_t)(rdr->maxparallel * rdr->parallelfactor + 0.5f);
-	return (size < 1) ? 1 : size;
+	return (rdr && rdr->parallel_slots_prov && rdr->parallel_slots_prov_size > 0)
+		? rdr->parallel_slots_prov_size : 0;
 }
 
 /**
@@ -273,16 +309,17 @@ static void clear_blocked_services(struct s_reader *rdr)
  */
 static int32_t reader_cleanup_slots_nolock(struct s_reader *rdr, struct timeb *now)
 {
-	if(!rdr || rdr->maxparallel <= 0)
+	if(!rdr || rdr->maxparallel <= 0 || !rdr->parallel_slots || rdr->parallel_slots_size <= 0)
 		return 0;
 
 	int32_t i;
+	int32_t active_size = rdr->parallel_slots_size;
 	int32_t active_count = 0;
 	int32_t pending_count = 0;
 	int32_t free_active = -1;  // First empty slot in active array
 
 	// Pass 1: Clean expired slots in active array, count active
-	for(i = 0; i < rdr->maxparallel; i++)
+	for(i = 0; i < active_size; i++)
 	{
 		if(rdr->parallel_slots[i].srvid == 0)
 		{
@@ -332,7 +369,7 @@ static int32_t reader_cleanup_slots_nolock(struct s_reader *rdr, struct timeb *n
 
 	// Pass 3: Upgrade pending to active if space available (FIFO)
 	// This handles the zapping case: old service expired, new one can be promoted
-	while(active_count < rdr->maxparallel && pending_count > 0)
+	while(active_count < active_size && pending_count > 0)
 	{
 		// Find oldest pending (largest age = first to arrive = FIFO upgrade)
 		int32_t oldest_idx = -1;
@@ -357,7 +394,7 @@ static int32_t reader_cleanup_slots_nolock(struct s_reader *rdr, struct timeb *n
 		// Find empty slot in active array
 		if(free_active < 0)
 		{
-			for(i = 0; i < rdr->maxparallel; i++)
+			for(i = 0; i < active_size; i++)
 			{
 				if(rdr->parallel_slots[i].srvid == 0)
 				{
@@ -384,7 +421,7 @@ static int32_t reader_cleanup_slots_nolock(struct s_reader *rdr, struct timeb *n
 
 	// If active slots are now available, clear blocked list
 	// This allows previously blocked clients to try again
-	if(active_count < rdr->maxparallel)
+	if(active_count < active_size)
 	{
 		clear_blocked_services(rdr);
 	}
@@ -402,16 +439,17 @@ static int32_t reader_cleanup_slots_nolock(struct s_reader *rdr, struct timeb *n
  */
 static void reader_drop_pending_nolock(struct s_reader *rdr, struct timeb *now)
 {
-	if(!rdr || rdr->maxparallel <= 0)
+	if(!rdr || rdr->maxparallel <= 0 || !rdr->parallel_slots || rdr->parallel_slots_size <= 0)
 		return;
 
 	// Count active and pending
 	int32_t i;
+	int32_t active_size = rdr->parallel_slots_size;
 	int32_t active_count = 0;
 	int32_t pending_count = 0;
 	int32_t pending_size = get_pending_size(rdr);
 
-	for(i = 0; i < rdr->maxparallel; i++)
+	for(i = 0; i < active_size; i++)
 	{
 		if(rdr->parallel_slots[i].srvid != 0)
 			active_count++;
@@ -423,7 +461,7 @@ static void reader_drop_pending_nolock(struct s_reader *rdr, struct timeb *now)
 	}
 
 	// Drop pending if active array is full (FIFO - oldest dropped first)
-	while(active_count >= rdr->maxparallel && pending_count > 0)
+	while(active_count >= active_size && pending_count > 0)
 	{
 		// Find oldest pending (largest age = first to arrive = drop first)
 		int32_t oldest_idx = -1;
@@ -467,15 +505,22 @@ static void reader_drop_pending_nolock(struct s_reader *rdr, struct timeb *now)
  */
 static int8_t reader_has_capacity(struct s_reader *rdr, uint16_t srvid, struct s_client *client)
 {
-	if(!rdr || rdr->maxparallel <= 0)
-		return 1;  // unlimited
+	if(!rdr || rdr->maxparallel <= 0 || !rdr->parallel_lock.name || !rdr->parallel_slots || rdr->parallel_slots_size <= 0)
+		return 1;  // unlimited or not yet allocated
 
 	cs_readlock(__func__, &rdr->parallel_lock);
+
+	if(!rdr->parallel_slots || rdr->parallel_slots_size <= 0)
+	{
+		cs_readunlock(__func__, &rdr->parallel_lock);
+		return 1;
+	}
 
 	struct timeb now;
 	cs_ftime(&now);
 
 	int32_t i;
+	int32_t active_size = rdr->parallel_slots_size;
 	int32_t pending_size = get_pending_size(rdr);
 	int8_t result = 0;
 
@@ -487,7 +532,7 @@ static int8_t reader_has_capacity(struct s_reader *rdr, uint16_t srvid, struct s
 	}
 
 	// Check if service already registered in active array
-	for(i = 0; i < rdr->maxparallel; i++)
+	for(i = 0; i < active_size; i++)
 	{
 		if(rdr->parallel_slots[i].srvid == srvid)
 		{
@@ -508,7 +553,7 @@ static int8_t reader_has_capacity(struct s_reader *rdr, uint16_t srvid, struct s
 
 	// Count active slots (with expiry check)
 	int32_t active_count = 0;
-	for(i = 0; i < rdr->maxparallel; i++)
+	for(i = 0; i < active_size; i++)
 	{
 		if(rdr->parallel_slots[i].srvid != 0)
 		{
@@ -520,7 +565,7 @@ static int8_t reader_has_capacity(struct s_reader *rdr, uint16_t srvid, struct s
 	}
 
 	// Space in active array?
-	if(active_count < rdr->maxparallel)
+	if(active_count < active_size)
 	{
 		result = 1;
 		goto done;
@@ -565,10 +610,16 @@ done:
  */
 static int8_t reader_register_service(struct s_reader *rdr, uint16_t srvid, struct s_client *client)
 {
-	if(!rdr || rdr->maxparallel <= 0)
-		return 1;  // unlimited, always OK
+	if(!rdr || rdr->maxparallel <= 0 || !rdr->parallel_lock.name || !rdr->parallel_slots || rdr->parallel_slots_size <= 0)
+		return 1;  // unlimited or not yet allocated
 
 	cs_writelock(__func__, &rdr->parallel_lock);
+
+	if(!rdr->parallel_slots || rdr->parallel_slots_size <= 0)
+	{
+		cs_writeunlock(__func__, &rdr->parallel_lock);
+		return 1;
+	}
 
 	// If client is registering a DIFFERENT service, unblock them
 	// (they zapped away from the blocked service)
@@ -581,6 +632,7 @@ static int8_t reader_register_service(struct s_reader *rdr, uint16_t srvid, stru
 	int32_t active_count = reader_cleanup_slots_nolock(rdr, &now);
 
 	int32_t i;
+	int32_t active_size = rdr->parallel_slots_size;
 	int32_t pending_size = get_pending_size(rdr);
 
 	// Search for existing slot in both arrays
@@ -590,7 +642,7 @@ static int8_t reader_register_service(struct s_reader *rdr, uint16_t srvid, stru
 	int32_t free_pending = -1;
 
 	// Search active array
-	for(i = 0; i < rdr->maxparallel; i++)
+	for(i = 0; i < active_size; i++)
 	{
 		if(rdr->parallel_slots[i].srvid == srvid)
 			existing_active = i;
@@ -629,7 +681,7 @@ static int8_t reader_register_service(struct s_reader *rdr, uint16_t srvid, stru
 		is_pending = 1;
 		array_name = "pending";
 	}
-	else if(active_count < rdr->maxparallel && free_active >= 0)
+	else if(active_count < active_size && free_active >= 0)
 	{
 		// New service, space in active array
 		slot = &rdr->parallel_slots[free_active];
@@ -656,7 +708,7 @@ static int8_t reader_register_service(struct s_reader *rdr, uint16_t srvid, stru
 		// No slot available in either array
 		cs_writeunlock(__func__, &rdr->parallel_lock);
 		cs_log("reader %s: no slot available for service %04X (all %d+%d slots used)",
-			rdr->label, srvid, rdr->maxparallel, pending_size);
+			rdr->label, srvid, active_size, pending_size);
 		return 0;
 	}
 
@@ -684,7 +736,7 @@ static int8_t reader_register_service(struct s_reader *rdr, uint16_t srvid, stru
 
 	// Recount for logging (drop may have changed counts)
 	int32_t final_active = 0, final_pending = 0;
-	for(i = 0; i < rdr->maxparallel; i++)
+	for(i = 0; i < active_size; i++)
 	{
 		if(rdr->parallel_slots[i].srvid != 0)
 			final_active++;
@@ -700,29 +752,29 @@ static int8_t reader_register_service(struct s_reader *rdr, uint16_t srvid, stru
 		if(final_pending > 0)
 		{
 			cs_log_dbg(D_READER, "reader %s: registered service %04X in %s slot %d (%d/%d active, +%d pending)",
-				rdr->label, srvid, array_name, slot_idx, final_active, rdr->maxparallel, final_pending);
+				rdr->label, srvid, array_name, slot_idx, final_active, active_size, final_pending);
 		}
 		else
 		{
 			cs_log_dbg(D_READER, "reader %s: registered service %04X in %s slot %d (%d/%d active)",
-				rdr->label, srvid, array_name, slot_idx, final_active, rdr->maxparallel);
+				rdr->label, srvid, array_name, slot_idx, final_active, active_size);
 		}
 
 		// Log "now full" only once per state change, and only for active services
-		if(!is_pending && final_active >= rdr->maxparallel && !rdr->parallel_full)
+		if(!is_pending && final_active >= active_size && !rdr->parallel_full)
 		{
 			rdr->parallel_full = 1;
 			cs_log("reader %s: now full (%d/%d active)",
-				rdr->label, final_active, rdr->maxparallel);
+				rdr->label, final_active, active_size);
 		}
 	}
 
 	// Reset full flag when capacity becomes available
-	if(final_active < rdr->maxparallel && rdr->parallel_full)
+	if(final_active < active_size && rdr->parallel_full)
 	{
 		rdr->parallel_full = 0;
 		cs_log_dbg(D_READER, "reader %s: capacity available (%d/%d active)",
-			rdr->label, final_active, rdr->maxparallel);
+			rdr->label, final_active, active_size);
 	}
 
 	cs_writeunlock(__func__, &rdr->parallel_lock);
@@ -2397,12 +2449,22 @@ int32_t write_ecm_answer(struct s_reader *reader, ECM_REQUEST *er, int8_t rc, ui
 	}
 
 #ifdef CS_CACHEEX_AIO
-	if(rc < E_NOTFOUND && !er->localgenerated && (reader->cacheex.localgenerated_only_in || chk_lg_only(er, &reader->cacheex.lg_only_in_tab)) && !chk_srvid_localgenerated_only_exception(er))
+	if(rc < E_NOTFOUND && !er->localgenerated && !chk_srvid_localgenerated_only_exception(er))
 	{
-		cs_log_dbg(D_CACHEEX, "reader: %s !er->localgenerated - rc: E_NOTFOUND set, no stats written for reader", reader ? reader->label : "-");
-		rc = E_NOTFOUND;
-		dontsetAnswered = 1;
-		dontwriteStats = 1;
+		bool lg_only_in = reader->cacheex.localgenerated_only_in;
+		if(!lg_only_in)
+		{
+			cacheex_filter_rdlock();
+			lg_only_in = chk_lg_only(er, &reader->cacheex.lg_only_in_tab);
+			cacheex_filter_unlock();
+		}
+		if(lg_only_in)
+		{
+			cs_log_dbg(D_CACHEEX, "reader: %s !er->localgenerated - rc: E_NOTFOUND set, no stats written for reader", reader ? reader->label : "-");
+			rc = E_NOTFOUND;
+			dontsetAnswered = 1;
+			dontwriteStats = 1;
+		}
 	}
 #endif
 
@@ -2915,53 +2977,56 @@ void write_ecm_answer_fromcache(struct s_write_from_cache *wfc)
 #ifdef CS_CACHEEX_AIO
 static bool ecm_cache_check(ECM_REQUEST *er)
 {
-	if(ecm_cache_init_done && cfg.ecm_cache_droptime > 0)
+	if(!er->csp_hash)
+		{ return true; }
+
+	if(ecm_cache_init_done && cfg.ecm_cache_droptime > 0 && (cfg.ecm_cache_size > 0 || cfg.ecm_cache_memory > 0))
 	{
 		ECM_CACHE *ecm_cache = NULL;
 		SAFE_RWLOCK_WRLOCK(&ecm_cache_lock);
 		ecm_cache = find_hash_table(&ht_ecm_cache, &er->csp_hash, sizeof(uint32_t), &compare_csp_hash_ecmcache);
 		if(!ecm_cache)
 		{
-			// ecm_cache-size(count/memory) pre-check
-			if(
-				(cfg.ecm_cache_size && (cfg.ecm_cache_size > tommy_hashlin_count(&ht_ecm_cache)))
-				|| 	(cfg.ecm_cache_memory && (cfg.ecm_cache_memory*1024*1024 > tommy_hashlin_memory_usage(&ht_ecm_cache)))
-			)
+			while(ecm_cache_is_full())
 			{
-				if(cs_malloc(&ecm_cache, sizeof(ECM_CACHE)))
-				{
-					ecm_cache->csp_hash = er->csp_hash;
-					cs_ftime(&ecm_cache->first_recv_time);
-					cs_ftime(&ecm_cache->upd_time);
+				node *head = get_first_node_list(&ll_ecm_cache);
+				if(!head)
+					{ break; }
 
-					tommy_hashlin_insert(&ht_ecm_cache, &ecm_cache->ht_node, ecm_cache, tommy_hash_u32(0, &er->csp_hash, sizeof(er->csp_hash)));
-					tommy_list_insert_tail(&ll_ecm_cache, &ecm_cache->ll_node, ecm_cache);
-
-					SAFE_RWLOCK_UNLOCK(&ecm_cache_lock);
-					return true;
-				}
-				else{
-					SAFE_RWLOCK_UNLOCK(&ecm_cache_lock);
-					cs_log("[ecm_cache] ERROR: NO added HASH to ecm_cache!!");
-					return false;
-				}
+				ECM_CACHE *oldest = get_data_from_node(head);
+				remove_elem_list(&ll_ecm_cache, &oldest->ll_node);
+				remove_elem_hash_table(&ht_ecm_cache, &oldest->ht_node);
+				NULLFREE(oldest);
 			}
-			else{
-				// clean cache call;
+
+			if(cs_malloc(&ecm_cache, sizeof(ECM_CACHE)))
+			{
+				ecm_cache->csp_hash = er->csp_hash;
+				cs_ftime(&ecm_cache->first_recv_time);
+				ecm_cache->upd_time = ecm_cache->first_recv_time;
+
+				tommy_hashlin_insert(&ht_ecm_cache, &ecm_cache->ht_node, ecm_cache, tommy_hash_u32(0, &er->csp_hash, sizeof(er->csp_hash)));
+				tommy_list_insert_tail(&ll_ecm_cache, &ecm_cache->ll_node, ecm_cache);
+
 				SAFE_RWLOCK_UNLOCK(&ecm_cache_lock);
-				ecm_cache_cleanup(true);
+				return true;
+			}
+			else
+			{
+				SAFE_RWLOCK_UNLOCK(&ecm_cache_lock);
+				cs_log("[ecm_cache] ERROR: NO added HASH to ecm_cache!!");
 				return false;
 			}
 		}
 		// ecm found
-		else{
-			int64_t gone_diff = 0;
-			gone_diff = comp_timeb(&er->tps, &ecm_cache->first_recv_time);
-			cs_ftime(&ecm_cache->upd_time);
+		else
+		{
+			int64_t gone_diff = comp_timeb(&er->tps, &ecm_cache->first_recv_time);
+			ecm_cache_touch(ecm_cache);
 
-			if(gone_diff >= cfg.ecm_cache_droptime * 1000)
+			if(gone_diff >= (int64_t)cfg.ecm_cache_droptime * 1000)
 			{
-				cs_log_dbg(D_CW_CACHE, "[ecm_cache] ECM drop, current ecm_cache_size: %i - ecm_cache-mem-size: %i MiB", count_hash_table(&ht_ecm_cache), (int)(tommy_hashlin_memory_usage(&ht_ecm_cache)/1024/1024));
+				cs_log_dbg(D_CW_CACHE, "[ecm_cache] ECM drop, current ecm_cache_size: %i - ecm_cache-mem-size: %zu MiB", count_hash_table(&ht_ecm_cache), ecm_cache_mem_usage() / (1024 * 1024));
 				SAFE_RWLOCK_UNLOCK(&ecm_cache_lock);
 				return false;
 			}
@@ -2970,7 +3035,8 @@ static bool ecm_cache_check(ECM_REQUEST *er)
 		SAFE_RWLOCK_UNLOCK(&ecm_cache_lock);
 		return true;
 	}
-	else{
+	else
+	{
 		cs_log_dbg(D_CW_CACHE,"[ecm_cache] ecm_cache_init_done %i cfg.ecm_cache_size: %"PRIu32" cfg.ecm_cache_memory %"PRIu32" MiB", ecm_cache_init_done, cfg.ecm_cache_size, cfg.ecm_cache_memory);
 		return true;
 	}
@@ -2979,16 +3045,6 @@ static bool ecm_cache_check(ECM_REQUEST *er)
 
 void get_cw(struct s_client *client, ECM_REQUEST *er)
 {
-#ifdef CS_CACHEEX_AIO
-	cacheex_update_hash(er);
-	if(!ecm_cache_check(er))
-	{
-		er->rc = E_INVALID;
-		send_dcw(client, er);
-		free_ecm(er);
-		return;
-	}
-#endif
 	cs_log_dump_dbg(D_ATR, er->ecm, er->ecmlen, "get cw for ecm:");
 	cs_log_dbg(D_LB, "{client %s, caid %04X, prid %06X, srvid %04X} [get_cw] NEW REQUEST!", (check_client(er->client) ? er->client->account->usr : "-"), er->caid, er->prid, er->srvid);
 	increment_n_request(client);
@@ -3326,6 +3382,15 @@ void get_cw(struct s_client *client, ECM_REQUEST *er)
 	// store ECM in cache
 	memcpy(er->ecmd5, MD5(er->ecm + offset, er->ecmlen - offset, md5tmp), CS_ECMSTORESIZE);
 	cacheex_update_hash(er);
+#ifdef CS_CACHEEX_AIO
+	if(!ecm_cache_check(er))
+	{
+		er->rc = E_INVALID;
+		send_dcw(client, er);
+		free_ecm(er);
+		return;
+	}
+#endif
 	ac_chk(client, er, 0);
 
 

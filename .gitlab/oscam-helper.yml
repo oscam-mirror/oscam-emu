@@ -256,6 +256,7 @@
       fi;
     - !reference [.helper, upx-installer]
     - | #make build
+      set -o pipefail
       PATH="$HOME/bin:$PATH"
       [ ! -d build/${ARCH} ] && mkdir -p build/${ARCH}
       ./config.sh --enable all --disable $DISABLE_OPT |& tee build/${ARCH}/oscam-make-${ARCH}${BIN_EXT}.log
@@ -263,6 +264,7 @@
       make OSCAM_BIN=build/${ARCH}/oscam-make-${ARCH}${BIN_EXT} "EXTRA_CFLAGS=$CFLAGS" $MAKE_OPT |& tee -a build/${ARCH}/oscam-make-${ARCH}${BIN_EXT}.log
       rm -f build/${ARCH}/oscam-make-${ARCH}${BIN_EXT}.debug 2>/dev/null
     - | #cmake build
+      set -o pipefail
       PATH="$HOME/bin:$PATH"
       [ ! -d build/${ARCH} ] && mkdir -p build/${ARCH}; cd build/${ARCH}
       if [ "$ARCH" == "android12" ]; then
@@ -289,10 +291,22 @@
     - !reference [.helper, terminal-color]
     - |
       OSCAM_BIN="$(find "build/${ARCH}/" ! -name '*.log' -name "oscam-${OSCAM_BUILD}-${ARCH}*" -type f -print -quit)"
-      $OSCAM_BIN --help | head -n 12 | tee ${OSCAM_BIN}-test.log
-      timeout 5 $OSCAM_BIN --config-dir .secure_files/ --temp-dir ./build/${ARCH}/ | tee -a ${OSCAM_BIN}-test.log || true
+      if [ -z "$OSCAM_BIN" ] || [ ! -x "$OSCAM_BIN" ]; then
+        echo -e "${TC_FNT_RED}Expected OSCam binary not found or not executable in build/${ARCH}/!${TC_FNT_DEFAULT}"
+        exit 1
+      fi
+      HELP_OUT="$("$OSCAM_BIN" --help)"
+      printf '%s\n' "$HELP_OUT" | head -n 12 | tee "${OSCAM_BIN}-test.log"
+      set +e
+      timeout 5 "$OSCAM_BIN" --config-dir .secure_files/ --temp-dir "./build/${ARCH}/" |& tee -a "${OSCAM_BIN}-test.log"
+      STARTUP_RC=${PIPESTATUS[0]}
+      set -e
+      if [ "$STARTUP_RC" -ne 124 ]; then
+        echo -e "${TC_FNT_RED}OSCam exited prematurely during startup test (exit code: ${STARTUP_RC})!${TC_FNT_DEFAULT}"
+        exit 1
+      fi
     - | #evaluate startup
-      if [[ $(grep -ci 'error:' ${OSCAM_BIN}-test.log) -gt 1 ]]; then
+      if [[ $(grep -ci 'error:' "${OSCAM_BIN}-test.log") -gt 1 ]]; then
         echo -e "${TC_FNT_RED}Please check your commit, startup errors occurred!${TC_FNT_DEFAULT}";
         exit 1;
       fi;
