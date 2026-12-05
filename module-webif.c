@@ -2155,23 +2155,18 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 		if(rdr->label[0] && rdr->typ)
 		{
 #ifdef CS_CACHEEX_AIO
-			char *new_proto;
+			char new_proto[64];
+			int32_t feature_bitfield = rdr->cacheex.feature_bitfield;
 #if defined(MODULE_CAMD35) || defined (MODULE_CAMD35_TCP)
-			if(rdr->cacheex.feature_bitfield || (cl && cl->c35_extmode > 1))
+			bool is_aio = (feature_bitfield != 0) || (cl && cl->c35_extmode > 1);
 #else
-			if(rdr->cacheex.feature_bitfield)
+			bool is_aio = (feature_bitfield != 0);
 #endif
+			const char *display_proto = proto;
+			if(is_aio)
 			{
-				const char *aio_suffix = " (cx-aio)";
-
-				if(cs_malloc(&new_proto, cs_strlen(proto)+cs_strlen(aio_suffix)+1)) {
-					if (!cs_strncat(new_proto, (char *)proto, cs_strlen(proto)+cs_strlen(aio_suffix)+1)) {
-						cs_log("FIXME!");
-					}
-					if (!cs_strncat(new_proto, (char *)aio_suffix, cs_strlen(proto)+cs_strlen(aio_suffix)+1)) {
-						cs_log("FIXME!");
-					}
-				}
+				snprintf(new_proto, sizeof(new_proto), "%s (cx-aio)", proto);
+				display_proto = new_proto;
 			}
 #endif
 			total_readers += 1;
@@ -2216,39 +2211,24 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 				connected_readers += 1;
 
 #ifdef CS_CACHEEX_AIO
-				if(rdr->cacheex.feature_bitfield)
+				tpl_addVar(vars, TPLADD, "CLIENTPROTOSORT", display_proto);
+				tpl_addVar(vars, TPLADD, "CLIENTPROTO", display_proto);
+				if(cfg.http_showpicons)
 				{
-					tpl_addVar(vars, TPLADD, "CLIENTPROTOSORT", (const char*)new_proto);
-					tpl_addVar(vars, TPLADD, "CLIENTPROTO", (const char*)new_proto);
-					if(cfg.http_showpicons)
+					char picon_name[sizeof(new_proto)];
+					snprintf(picon_name, sizeof(picon_name), "%s", display_proto);
+					if(picon_exists(picon_name))
 					{
-						char picon_name[32];
-						snprintf(picon_name, sizeof(picon_name) / sizeof(char) - 1, "%s", new_proto);
-						if(picon_exists(picon_name))
-						{
-							tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s",(char*)new_proto);
-						}
+						tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s", display_proto);
 					}
+				}
 
-					if(rdr->cacheex.feature_bitfield & 32)
-						tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", webif_encode_value(vars, rdr->cacheex.aio_version, apicall));
-					else
-						tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", "[cx-aio < 9.2.3]");
-				}
+				if(feature_bitfield & 32)
+					{ tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", webif_encode_value(vars, rdr->cacheex.aio_version, apicall)); }
+				else if(feature_bitfield)
+					{ tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", "[cx-aio < 9.2.3]"); }
 				else
-				{
-					tpl_addVar(vars, TPLADD, "CLIENTPROTOSORT", proto);
-					tpl_addVar(vars, TPLADD, "CLIENTPROTO", proto);
-					if(cfg.http_showpicons)
-					{
-						char picon_name[32];
-						snprintf(picon_name, sizeof(picon_name) / sizeof(char) - 1, "%s", proto);
-						if(picon_exists(picon_name))
-						{
-							tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s",(char *)proto);
-						}
-					}
-				}
+					{ tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", ""); }
 #else
 				tpl_addVar(vars, TPLADD, "CLIENTPROTO", reader_get_type_desc(rdr, 0));
 				tpl_addVar(vars, TPLADD, "CLIENTPROTOSORT", reader_get_type_desc(rdr, 0));
@@ -2339,16 +2319,9 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 			{
 				tpl_addVar(vars, TPLADD, "READERBIT", tpl_getTpl(vars, picon_exists(xml_encode(vars, rdr->label)) ? "READERNAMEBIT" : "READERNOICON"));
 #ifdef CS_CACHEEX_AIO
-				if(rdr->cacheex.feature_bitfield)
-				{
-					tpl_addVar(vars, TPLADD, "CLIENTPROTO", picon_exists(xml_encode(vars, (const char*)new_proto)) ? tpl_getTpl(vars, "READERCTYPBIT") : tpl_getTpl(vars, "READERCTYPNOICON"));
-				}
-				else
-				{
-#endif
+				tpl_addVar(vars, TPLADD, "CLIENTPROTO", picon_exists(xml_encode(vars, display_proto)) ? tpl_getTpl(vars, "READERCTYPBIT") : tpl_getTpl(vars, "READERCTYPNOICON"));
+#else
 				tpl_addVar(vars, TPLADD, "CLIENTPROTO", picon_exists(xml_encode(vars, reader_get_type_desc(rdr, 0))) ? tpl_getTpl(vars, "READERCTYPBIT") : tpl_getTpl(vars, "READERCTYPNOICON"));
-#ifdef CS_CACHEEX_AIO
-				}
 #endif
 			}
 			else
@@ -2460,12 +2433,6 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 					jsondelimiter++;
 				}
 			}
-#ifdef CS_CACHEEX_AIO
-			if(rdr->cacheex.feature_bitfield)
-			{
-				free(new_proto);
-			}
-#endif
 		}
 	}
 
@@ -5134,24 +5101,14 @@ static char *send_oscam_user_config(struct templatevars *vars, struct uriparams 
 		}
 #ifdef CS_CACHEEX_AIO
 #if defined(MODULE_CAMD35) || defined (MODULE_CAMD35_TCP)
-		if(latestclient != NULL && (latestclient->account->cacheex.feature_bitfield || latestclient->c35_extmode > 1))
+		if(latestclient != NULL && ((latestclient->account && latestclient->account->cacheex.feature_bitfield) || latestclient->c35_extmode > 1))
 #else
-		if(latestclient != NULL && (latestclient->account->cacheex.feature_bitfield))
+		if(latestclient != NULL && latestclient->account && latestclient->account->cacheex.feature_bitfield)
 #endif
 		{
-			const char *aio_suffix = " (cx-aio)";
-			char *new_proto;
-			if(cs_malloc(&new_proto, cs_strlen(proto)+cs_strlen(aio_suffix)+1)) {
-				if (!cs_strncat(new_proto, (char *)proto, cs_strlen(proto)+cs_strlen(aio_suffix)+1)) {
-					cs_log("FIXME!");
-				}
-				if (cs_strncat(new_proto, (char *)aio_suffix, cs_strlen(proto)+cs_strlen(aio_suffix)+1)) {
-					webif_add_client_proto(vars, latestclient, (const char *)new_proto, apicall);
-				} else {
-					cs_log("FIXME!");
-				}
-				free(new_proto);
-			}
+			char new_proto[64];
+			snprintf(new_proto, sizeof(new_proto), "%s (cx-aio)", proto);
+			webif_add_client_proto(vars, latestclient, new_proto, apicall);
 		} else {
 #endif
 		webif_add_client_proto(vars, latestclient, proto, apicall);
@@ -6268,20 +6225,9 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 						|| (cl->typ == 'p' && cl->reader && cl->reader->cacheex.feature_bitfield))
 					)
 					{
-						const char *aio_suffix = " (cx-aio)";
-						char *new_proto;
-						if(cs_malloc(&new_proto, cs_strlen(proto)+cs_strlen(aio_suffix)+1)) {
-							new_proto[0] = '\0';
-							if (!cs_strncat(new_proto, (char *)proto, cs_strlen(proto)+cs_strlen(aio_suffix)+1)) {
-								cs_log("FIXME!");
-							}
-							if (cs_strncat(new_proto, (char *)aio_suffix, cs_strlen(proto)+cs_strlen(aio_suffix)+1)) {
-								webif_add_client_proto(vars, cl, (const char*)new_proto, apicall);
-							} else {
-								cs_log("FIXME!");
-							}
-							free(new_proto);
-						}
+						char new_proto[64];
+						snprintf(new_proto, sizeof(new_proto), "%s (cx-aio)", proto);
+						webif_add_client_proto(vars, cl, new_proto, apicall);
 					} else {
 #endif
 					webif_add_client_proto(vars, cl, proto, apicall);
