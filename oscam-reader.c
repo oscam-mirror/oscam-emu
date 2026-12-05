@@ -1556,9 +1556,6 @@ void kill_all_readers(void)
 			{ continue; }
 		rdr_log(rdr, "Killing reader");
 		kill_thread(cl);
-#ifdef CS_CACHEEX_AIO
-			ll_destroy_data(&cl->ll_cacheex_stats);
-#endif
 	}
 	first_active_reader = NULL;
 }
