@@ -81,7 +81,7 @@ typedef struct cw_cache_t
 typedef struct cw_cache_setting_t
 {
 	int8_t			mode;
-	uint16_t		timediff_old_cw;
+	uint32_t		timediff_old_cw;
 } CW_CACHE_SETTING;
 #endif
 
@@ -144,7 +144,6 @@ void free_cache(void)
 		deinitialize_hash_table(&ht_cw_cache);
 		pthread_rwlock_destroy(&cw_cache_lock);
 	}
-	ecm_cache_cleanup(true);
 #endif
 	if(cache_init_done)
 	{
@@ -160,7 +159,10 @@ uint32_t cache_size_lg(void)
 	if(!cache_init_done)
 		{ return 0; }
 
-	return lg_cache_size;
+	SAFE_RWLOCK_RDLOCK(&cache_lock);
+	uint32_t size = lg_cache_size;
+	SAFE_RWLOCK_UNLOCK(&cache_lock);
+	return size;
 }
 #endif
 
@@ -308,14 +310,18 @@ static bool cwcycle_check_cache(struct s_client *cl, ECM_REQUEST *er, CW *cw)
 
 	uint8_t cwc_ct   = cw->cwc_cycletime > 0 ? cw->cwc_cycletime : 0;
 	uint8_t cwc_ncwc = cw->cwc_next_cw_cycle < 2 ? cw->cwc_next_cw_cycle : 2;
-	if(checkcwcycle(cl, er, NULL, cw->cw, 0, cwc_ct, cwc_ncwc) != 0)
+	if(checkcwcycle(cl, er, NULL, cw->cw, 0, cwc_ct, cwc_ncwc
+#ifdef CS_CACHEEX_AIO
+			, cw->localgenerated
+#endif
+		) != 0)
 	{
 		cs_log_dbg(D_CWC | D_LB, "{client %s, caid %04X, srvid %04X} [check_cache] cyclecheck passed ecm in INT. cache.", (cl ? cl->account->usr : "-"), er->caid, er->srvid);
 	}
 	else
 	{
 #ifdef CS_CACHEEX_AIO
-		if(!er->localgenerated)
+		if(!cw->localgenerated)
 		{
 #endif
 			cs_log_dbg(D_CWC, "cyclecheck [BAD CW Cycle] from Int. Cache detected.. {client %s, caid %04X, srvid %04X} [check_cache] -> skip cache answer", (cl ? cl->account->usr : "-"), er->caid, er->srvid);
@@ -445,7 +451,7 @@ static void cacheex_cache_add(ECM_REQUEST *er, ECMHASH *result, CW *cw, bool add
 	if(!check_client(er->cacheex_src))
 		return;
 
-#ifdef CS_CACHEEX_AIO
+#if defined(CS_CACHEEX_AIO) && defined(WITH_DEBUG)
 	if (D_CACHEEX & cs_dblevel)
 	{
 		uint8_t remotenodeid[8];
@@ -478,7 +484,7 @@ static void cacheex_cache_add(ECM_REQUEST *er, ECMHASH *result, CW *cw, bool add
 		debug_ecm(D_CACHEEX|D_CSP, "got pushed ECM %s from %s", buf, er->from_csp ? "csp" : username(er->cacheex_src));
 #endif
 
-#ifdef CS_CACHEEX_AIO
+#if defined(CS_CACHEEX_AIO) && defined(WITH_DEBUG)
 	}
 #endif
 
@@ -556,7 +562,8 @@ static void cacheex_cache_add(ECM_REQUEST *er, ECMHASH *result, CW *cw, bool add
 #ifdef CS_CACHEEX_AIO
 CW_CACHE_SETTING get_cw_cache(ECM_REQUEST *er)
 {
-	int32_t i, timediff_old_cw = 0;
+	int32_t i;
+	uint32_t timediff_old_cw = 0;
 	int8_t mode = 0;
 
 	for(i = 0; i < cfg.cw_cache_settings.cwchecknum; i++)
@@ -586,7 +593,6 @@ CW_CACHE_SETTING get_cw_cache(ECM_REQUEST *er)
 
 	//check for correct values
 	if(mode>3 || mode<0) mode=0;
-	if(timediff_old_cw<1) timediff_old_cw=0;
 
 	CW_CACHE_SETTING cw_cache_setting;
 	memset(&cw_cache_setting, 0, sizeof(CW_CACHE_SETTING));
@@ -646,8 +652,8 @@ static bool cw_cache_check(ECM_REQUEST *er)
 			// cw found
 			else
 			{
-				char cw1[16*3+2];
-				char cw2[16*3+2];
+				char cw1[16*3+2] = "";
+				char cw2[16*3+2] = "";
 				int8_t drop_cw = 0;
 				int64_t gone_diff = 0;
 
@@ -667,12 +673,12 @@ static bool cw_cache_check(ECM_REQUEST *er)
 					{
 						uint8_t remotenodeid[8];
 						cacheex_get_srcnodeid(er, remotenodeid);
-						cs_log_dbg(D_CW_CACHE,"[dupe CW] cache: %04X:%06X:%04X:%s | in: %04X:%06X:%04X:%s | diff(now): %"PRIi64" ms > %"PRIu16" - %s - hop %i%s, src-nodeid %" PRIu64 "X", cw_cache->caid, cw_cache->prid, cw_cache->srvid, cw1, er->caid, er->prid, er->srvid, cw2, gone_diff, cw_cache_setting.timediff_old_cw, (er->selected_reader && cs_strlen(er->selected_reader->label)) ? er->selected_reader->label : username(er->cacheex_src), ll_count(er->csp_lastnodes), (er->localgenerated) ? " (lg)" : "", er->csp_lastnodes ? cacheex_node_id(remotenodeid): 0);
+						cs_log_dbg(D_CW_CACHE,"[dupe CW] cache: %04X:%06X:%04X:%s | in: %04X:%06X:%04X:%s | diff(now): %"PRIi64" ms > %"PRIu32" - %s - hop %i%s, src-nodeid %" PRIu64 "X", cw_cache->caid, cw_cache->prid, cw_cache->srvid, cw1, er->caid, er->prid, er->srvid, cw2, gone_diff, cw_cache_setting.timediff_old_cw, (er->selected_reader && cs_strlen(er->selected_reader->label)) ? er->selected_reader->label : username(er->cacheex_src), ll_count(er->csp_lastnodes), (er->localgenerated) ? " (lg)" : "", er->csp_lastnodes ? cacheex_node_id(remotenodeid): 0);
 					}
 
 					if(cw_cache->srvid == er->srvid && cw_cache->caid == er->caid) // same cw for same caid&srvid
 					{
-						cs_log_dbg(D_CW_CACHE,"[late CW] cache: %04X:%06X:%04X:%s | in: %04X:%06X:%04X:%s | diff(now): %"PRIi64" ms > %"PRIu16" - %s - hop %i%s", cw_cache->caid, cw_cache->prid, cw_cache->srvid, cw1, er->caid, er->prid, er->srvid, cw2, gone_diff, cw_cache_setting.timediff_old_cw, (er->selected_reader && cs_strlen(er->selected_reader->label)) ? er->selected_reader->label : username(er->cacheex_src), ll_count(er->csp_lastnodes), (er->localgenerated) ? " (lg)" : "");
+						cs_log_dbg(D_CW_CACHE,"[late CW] cache: %04X:%06X:%04X:%s | in: %04X:%06X:%04X:%s | diff(now): %"PRIi64" ms > %"PRIu32" - %s - hop %i%s", cw_cache->caid, cw_cache->prid, cw_cache->srvid, cw1, er->caid, er->prid, er->srvid, cw2, gone_diff, cw_cache_setting.timediff_old_cw, (er->selected_reader && cs_strlen(er->selected_reader->label)) ? er->selected_reader->label : username(er->cacheex_src), ll_count(er->csp_lastnodes), (er->localgenerated) ? " (lg)" : "");
 						drop_cw=1;
 
 					}
@@ -688,7 +694,7 @@ static bool cw_cache_check(ECM_REQUEST *er)
 						{
 							uint8_t remotenodeid[8];
 							cacheex_get_srcnodeid(er, remotenodeid);
-							cs_log_dbg(D_CW_CACHE,"[late-15sec+ CW] cache: %04X:%06X:%04X:%s | in: %04X:%06X:%04X:%s | diff(now): %"PRIi64" ms > %"PRIu16" - %s - hop %i%s, src-nodeid %" PRIu64 "X", cw_cache->caid, cw_cache->prid, cw_cache->srvid, cw1, er->caid, er->prid, er->srvid, cw2, gone_diff, cw_cache_setting.timediff_old_cw, (er->selected_reader && cs_strlen(er->selected_reader->label)) ? er->selected_reader->label : username(er->cacheex_src), ll_count(er->csp_lastnodes), (er->localgenerated) ? " (lg)" : "", er->csp_lastnodes ? cacheex_node_id(remotenodeid): 0);
+							cs_log_dbg(D_CW_CACHE,"[late-15sec+ CW] cache: %04X:%06X:%04X:%s | in: %04X:%06X:%04X:%s | diff(now): %"PRIi64" ms > %"PRIu32" - %s - hop %i%s, src-nodeid %" PRIu64 "X", cw_cache->caid, cw_cache->prid, cw_cache->srvid, cw1, er->caid, er->prid, er->srvid, cw2, gone_diff, cw_cache_setting.timediff_old_cw, (er->selected_reader && cs_strlen(er->selected_reader->label)) ? er->selected_reader->label : username(er->cacheex_src), ll_count(er->csp_lastnodes), (er->localgenerated) ? " (lg)" : "", er->csp_lastnodes ? cacheex_node_id(remotenodeid): 0);
 						}
 #endif
 						drop_cw = 1;
@@ -827,10 +833,6 @@ void add_cache(ECM_REQUEST *er)
 			lg_cache_size++;
 		}
 	}
-	else
-	{
-		cw->localgenerated = 0;
-	}
 #endif
 
 	// always update group and counter
@@ -838,8 +840,8 @@ void add_cache(ECM_REQUEST *er)
 	cw->count++;
 
 #ifdef CS_CACHEEX_AIO
-	// add count to er for checking @ cacheex_push
-	er->cw_count += cw->count;
+	// set count on er for checking @ cacheex_push
+	er->cw_count = cw->count;
 #endif
 	// sort cw_list by counter (DESC order)
 	if(cw->count>1)

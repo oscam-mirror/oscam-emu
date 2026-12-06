@@ -1064,7 +1064,7 @@ function fillStatus(list, type, data) {
  *	Statuspage Functions: Update Totals cacheEx
  */
 function updateCacheextotals(data) {
-	fillStatus(["total_cachexpush", "total_cachexgot", "rel_cachexhit", "total_cachesize"], "totals", data);
+	fillStatus(["total_cachexpush", "total_cachexgot", "total_cachexhit", "rel_cachexhit", "total_cachesize", "total_cachesize_lg"], "totals", data);
 }
 
 /*
