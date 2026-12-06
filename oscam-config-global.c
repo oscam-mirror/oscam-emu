@@ -934,14 +934,19 @@ static void cccam_port_fn(const char *token, char *value, void *UNUSED(setting),
 		}
 		return;
 	}
-	value = mk_t_cccam_port();
-	fprintf_conf(f, token, "%s\n", value);
-	free_mk_t(value);
+	if(cfg.cc_port[0] || cfg.http_full_cfg)
+	{
+		value = mk_t_cccam_port();
+		fprintf_conf(f, token, "%s\n", value);
+		free_mk_t(value);
+	}
 }
 
 static bool cccam_should_save_fn(void *UNUSED(var))
 {
-	return cfg.cc_port[0];
+	return cfg.cc_port[0]
+		|| array_has_nonzero_byte(cfg.cc_fixed_nodeid, sizeof(cfg.cc_fixed_nodeid))
+		|| cfg.cc_recv_timeout != DEFAULT_CC_RECV_TIMEOUT;
 }
 
 static const struct config_list cccam_opts[] =

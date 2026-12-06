@@ -60,6 +60,7 @@ CONFIGCAMD35                  config/camd35.html                                
 CONFIGCAMD35TCP               config/camd35tcp.html                                       MODULE_CAMD35_TCP
 CONFIGCCCAM                   config/cccam.html                                           MODULE_CCCAM
 CONFIGCCCAMCTRL               config/cccam_control.html                                   MODULE_CCCSHARE
+CONFIGCCCAMSHARE              config/cccam_share.html                                     MODULE_CCCSHARE
 CONFIGCONTENT                 config/config.html
 CONFIGDVBAPI                  config/dvbapi.html                                          HAVE_DVBAPI
 EXTENDEDCWAPI                 config/dvbapi_extended_cw_api.html                          WITH_EXTENDED_CW
