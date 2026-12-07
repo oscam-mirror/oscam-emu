@@ -690,9 +690,9 @@ void send_file(FILE *f, char *filename, char *subdir, time_t modifiedheader, uin
 	if(!strcmp(filename, "CSS"))
 	{
 		filename = cfg.http_css ? cfg.http_css : "";
-		if(subdir && cs_strlen(subdir) > 0)
+		if(cfg.http_tpl && cfg.http_tpl[0] && subdir && cs_strlen(subdir) > 0)
 		{
-			filename = tpl_getFilePathInSubdir(cfg.http_tpl ? cfg.http_tpl : "", subdir, "site", ".css", path, 255);
+			filename = tpl_getFilePathInSubdir(cfg.http_tpl, subdir, "site", ".css", path, sizeof(path));
 		}
 		mimetype = "text/css";
 		filen = 1;
@@ -700,46 +700,50 @@ void send_file(FILE *f, char *filename, char *subdir, time_t modifiedheader, uin
 	else if(!strcmp(filename, "JS"))
 	{
 		filename = cfg.http_jscript ? cfg.http_jscript : "";
-		if(subdir && cs_strlen(subdir) > 0)
+		if(cfg.http_tpl && cfg.http_tpl[0] && subdir && cs_strlen(subdir) > 0)
 		{
-			filename = tpl_getFilePathInSubdir(cfg.http_tpl ? cfg.http_tpl : "", subdir, "oscam", ".js", path, 255);
+			filename = tpl_getFilePathInSubdir(cfg.http_tpl, subdir, "oscam", ".js", path, sizeof(path));
 		}
 		mimetype = "text/javascript";
 		filen = 2;
 	}
 	else if(!strcmp(filename, "JQ"))
 	{
-		if(subdir && cs_strlen(subdir) > 0)
+		filename = "";
+		if(cfg.http_tpl && cfg.http_tpl[0] && subdir && cs_strlen(subdir) > 0)
 		{
-			filename = tpl_getFilePathInSubdir(cfg.http_tpl ? cfg.http_tpl : "", subdir, "jquery", ".js", path, 255);
+			filename = tpl_getFilePathInSubdir(cfg.http_tpl, subdir, "jquery", ".js", path, sizeof(path));
 		}
 		mimetype = "text/javascript";
 		filen = 3;
 	}
 
-	if(cs_strlen(filename) > 0 && file_exists(filename))
+	struct stat st;
+	if(cs_strlen(filename) > 0 && stat(filename, &st) == 0 && S_ISREG(st.st_mode))
 	{
-		struct stat st;
 		FILE *fp = NULL;
 		int32_t readen = 0;
 		uint32_t CSS_sz = 0;
 		char separator[255];
 
-		stat(filename, &st);
 		moddate = st.st_mtime;
 		memset(separator, 0, sizeof(separator));
 
 		if(filen == 1 && cfg.http_prepend_embedded_css)    // Prepend Embedded CSS
 		{
 			CSS = tpl_getUnparsedTpl("CSS", 1, "");
-			snprintf(separator, sizeof(separator), "\n/* Begin embedded CSS File: %s */\n", cfg.http_css);
+			snprintf(separator, sizeof(separator), "\n/* Begin embedded CSS File: %s */\n", cfg.http_css ? cfg.http_css : filename);
 		}
 
 		// We need at least size 1 or keepalive gets problems on some browsers...
 		if(st.st_size > 0)
 		{
 			if((fp = fopen(filename, "r")) == NULL)
+			{
+				send_error500(f);
+				NULLFREE(CSS);
 				return;
+			}
 
 			if (CSS)
 				CSS_sz += cs_strlen(CSS);
@@ -748,6 +752,7 @@ void send_file(FILE *f, char *filename, char *subdir, time_t modifiedheader, uin
 			{
 				send_error500(f);
 				fclose(fp);
+				NULLFREE(CSS);
 				return;
 			}
 
