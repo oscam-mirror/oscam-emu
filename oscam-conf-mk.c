@@ -214,6 +214,8 @@ char *mk_t_camd35tcp_port(void)
  */
 char *mk_t_cccam_port(void)
 {
+	if(!cfg.cc_port[0]) { return ""; }
+
 	int32_t i, pos = 0, needed = CS_MAXPORTS * 6 + 8;
 
 	char *value;
