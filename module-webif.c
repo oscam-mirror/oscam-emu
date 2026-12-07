@@ -371,11 +371,13 @@ static void cacheex_clear_all_stats(void)
 		account = account->next;
 	}
 	struct s_client *cl;
+	cs_readlock(__func__, &clientlist_lock);
 	for(cl = first_client->next; cl ; cl = cl->next)
 	{
 		cacheex_clear_client_stats(cl);
 		ll_clear_data(cl->ll_cacheex_stats);
 	}
+	cs_readunlock(__func__, &clientlist_lock);
 	cacheex_clear_client_stats(first_client);
 }
 #endif
@@ -602,6 +604,7 @@ static void refresh_oscam(enum refreshtypes refreshtype)
 		ac_init_stat();
 		struct s_client *cl;
 		struct s_auth *account;
+		cs_readlock(__func__, &clientlist_lock);
 		for(cl = first_client->next; cl ; cl = cl->next)
 		{
 			if(cl->typ == 'c' && (account = cl->account))
@@ -609,6 +612,7 @@ static void refresh_oscam(enum refreshtypes refreshtype)
 				cl->ac_limit   = (account->ac_users * 100 + 80) * cfg.ac_stime;
 			}
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 		break;
 #endif
 	default:
@@ -2053,11 +2057,13 @@ static void clear_rdr_stats(struct s_reader *rdr)
 static void clear_all_rdr_stats(void)
 {
 	struct s_reader *rdr;
+	cs_readlock(__func__, &readerlist_lock);
 	LL_ITER itr = ll_iter_create(configured_readers);
 	while((rdr = ll_iter_next(&itr)))
 	{
 		clear_rdr_stats(rdr);
 	}
+	cs_readunlock(__func__, &readerlist_lock);
 }
 
 static inline const char *webif_encode_value(struct templatevars *vars, const char *val, int32_t apicall)
@@ -2195,6 +2201,7 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 		}
 	}
 
+	cs_readlock(__func__, &readerlist_lock);
 	LL_ITER itr = ll_iter_create(configured_readers);
 
 	if(!apicall)
@@ -2508,6 +2515,7 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 			}
 		}
 	}
+	cs_readunlock(__func__, &readerlist_lock);
 
 	tpl_printf(vars, TPLADD, "TOTAL_READERS", "%d", total_readers);
 	tpl_printf(vars, TPLADD, "TOTAL_DISABLED_READERS", "%d", disabled_readers);
@@ -2604,7 +2612,9 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 		reader_ = newrdr->label;
 		reader_set_defaults(newrdr);
 		newrdr->enable = 0; // do not start the reader because must configured before
+		cs_writelock(__func__, &readerlist_lock);
 		ll_append(configured_readers, newrdr);
+		cs_writeunlock(__func__, &readerlist_lock);
 		tpl_addMsg(vars, "New Reader has been added with default settings");
 	}
 	else if(strcmp(getParam(params, "action"), "Save") == 0)
@@ -3756,6 +3766,7 @@ static char *send_oscam_reader_stats(struct templatevars *vars, struct uriparams
 	if(rdr->lb_stat)
 	{
 		int32_t statsize;
+		cs_readlock(__func__, &rdr->lb_stat_lock);
 		// @todo alno: sort by click, 0=ascending, 1=descending (maybe two buttons or reverse on second click)
 		READER_STAT **statarray = get_sorted_stat_copy(rdr, 0, &statsize);
 		char channame[CS_SERVICENAME_SIZE];
@@ -3847,6 +3858,7 @@ static char *send_oscam_reader_stats(struct templatevars *vars, struct uriparams
 				}
 			}
 		}
+		cs_readunlock(__func__, &rdr->lb_stat_lock);
 		NULLFREE(statarray);
 	}
 	else
@@ -4995,6 +5007,7 @@ static char *send_oscam_user_config(struct templatevars *vars, struct uriparams 
 		isactive = 0;
 		int16_t nrclients = 0;
 		struct s_client *latestclient = NULL;
+		cs_readlock(__func__, &clientlist_lock);
 		for(cl = first_client->next; cl ; cl = cl->next)
 		{
 			if(cl->account && !strcmp(cl->account->usr, account->usr))
@@ -5135,6 +5148,7 @@ static char *send_oscam_user_config(struct templatevars *vars, struct uriparams 
 		if(latestclient != NULL){
 			n_request = latestclient->n_request[0];
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 
 		tpl_addVar(vars, TPLADD, "EXPIREVIEW", expdate_set ? "" : "exp");
 		tpl_addVar(vars, TPLADD, "GRPVIEW", grp_set ? "" : "grp");
@@ -5539,17 +5553,24 @@ static char *send_oscam_entitlement(struct templatevars *vars, struct uriparams 
 			{
 				int32_t i;
 				LLIST **sharelist = get_and_lock_sharelist();
-				LLIST *sharelist2 = ll_create("web-sharelist");
-				for(i = 0; i < CAID_KEY; i++)
+				if(sharelist)
 				{
-					if(sharelist[i])
-						{ ll_putall(sharelist2, sharelist[i]); }
+					LLIST *sharelist2 = ll_create("web-sharelist");
+					for(i = 0; i < CAID_KEY; i++)
+					{
+						if(sharelist[i])
+							{ ll_putall(sharelist2, sharelist[i]); }
+					}
+					struct cc_card **cardarray = get_sorted_card_copy(sharelist2, 0, &cardsize);
+					ll_destroy(&sharelist2);
+					print_cards(vars, params, cardarray, cardsize, 1, NULL, offset, apicall);
+					unlock_sharelist();
+					NULLFREE(cardarray);
 				}
-				unlock_sharelist();
-				struct cc_card **cardarray = get_sorted_card_copy(sharelist2, 0, &cardsize);
-				ll_destroy(&sharelist2);
-				print_cards(vars, params, cardarray, cardsize, 1, NULL, offset, apicall);
-				NULLFREE(cardarray);
+				else
+				{
+					unlock_sharelist();
+				}
 			}
 			else
 #endif
@@ -5558,8 +5579,10 @@ static char *send_oscam_entitlement(struct templatevars *vars, struct uriparams 
 				struct cc_data *rcc = (rc) ? rc->cc : NULL;
 				if(rcc && rcc->cards)
 				{
+					cs_readlock(__func__, &rcc->cards_busy);
 					struct cc_card **cardarray = get_sorted_card_copy(rcc->cards, 0, &cardsize);
 					print_cards(vars, params, cardarray, cardsize, 0, rdr, offset, apicall);
+					cs_readunlock(__func__, &rcc->cards_busy);
 					NULLFREE(cardarray);
 				}
 			}
@@ -5898,6 +5921,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		if(cs_strlen(cptr) > 1)
 			{ sscanf(cptr, "%p", (void **)(void *)&cl); }
 
+		cs_readlock(__func__, &clientlist_lock);
 		if(cl && is_valid_client(cl) && (cl->typ == 'c' || cl->typ == 'm'))
 		{
 			const char *cl_usr = username(cl);
@@ -5911,6 +5935,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 				cs_log("Client %s killed by WebIF from %s", cl_usr, cs_inet_ntoa(GET_IP()));
 			}
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 	}
 
 	if(strcmp(getParam(params, "action"), "resetuserstats") == 0 && !webif_deny_readonly(vars))
@@ -5958,8 +5983,10 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		struct s_client *hideidx = NULL;
 		sscanf(hide, "%p", (void **)(void *)&hideidx);
 
+		cs_readlock(__func__, &clientlist_lock);
 		if(hideidx && is_valid_client(hideidx))
 			{ hideidx->wihidden = 1; }
+		cs_readunlock(__func__, &clientlist_lock);
 	}
 
 	char *hideidle = getParam(params, "hideidle");
@@ -5968,42 +5995,50 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		if(atoi(hideidle) == 2)
 		{
 			struct s_client *cl;
+			cs_readlock(__func__, &clientlist_lock);
 			for(cl = first_client; cl ; cl = cl->next)
 			{
 				if(cl->typ == 's' || cl->typ == 'h' || cl->typ == 'm'){
 					cl->wihidden = 0;
 				}
 			}
+			cs_readunlock(__func__, &clientlist_lock);
 		}
 		else if(atoi(hideidle) == 3)
 		{
 			struct s_client *cl;
+			cs_readlock(__func__, &clientlist_lock);
 			for(cl = first_client; cl ; cl = cl->next)
 			{
 				if(cl->typ == 'r'){
 					cl->wihidden = 0;
 				}
 			}
+			cs_readunlock(__func__, &clientlist_lock);
 		}
 		else if(atoi(hideidle) == 4)
 		{
 			struct s_client *cl;
+			cs_readlock(__func__, &clientlist_lock);
 			for(cl = first_client; cl ; cl = cl->next)
 			{
 				if(cl->typ == 'p'){
 					cl->wihidden = 0;
 				}
 			}
+			cs_readunlock(__func__, &clientlist_lock);
 		}
 		else if(atoi(hideidle) == 5)
 		{
 			struct s_client *cl;
+			cs_readlock(__func__, &clientlist_lock);
 			for(cl = first_client; cl ; cl = cl->next)
 			{
 				if(cl->typ == 'c'){
 					cl->wihidden = 0;
 				}
 			}
+			cs_readunlock(__func__, &clientlist_lock);
 		}
 		else
 		{
@@ -6913,6 +6948,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 		}
 		int32_t latestactivity = 0;
 		struct s_client *latestclient = NULL;
+		cs_readlock(__func__, &clientlist_lock);
 		for(cl = first_client->next; cl ; cl = cl->next)
 		{
 			if(cl->account && !strcmp(cl->account->usr, account->usr))
@@ -6941,6 +6977,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 				}
 			}
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 	}
 	tpl_printf(vars, TPLADD, "TOTAL_USERS", "%d", total_users);
 	tpl_printf(vars, TPLADD, "TOTAL_ACTIVE", "%d", total_users - expired_or_disabled_users);
@@ -7259,6 +7296,7 @@ static char *send_oscam_services(struct templatevars * vars, struct uriparams * 
 						delete_from_SIDTABBITS(&account->sidtabs.ok, position, sidtablength);
 						delete_from_SIDTABBITS(&account->sidtabs.no, position, sidtablength);
 
+						cs_readlock(__func__, &clientlist_lock);
 						for(cl = first_client->next; cl ; cl = cl->next)
 						{
 							if(account == cl->account)
@@ -7267,8 +7305,10 @@ static char *send_oscam_services(struct templatevars * vars, struct uriparams * 
 								cl->sidtabs.no = account->sidtabs.no;
 							}
 						}
+						cs_readunlock(__func__, &clientlist_lock);
 					}
 
+					cs_readlock(__func__, &readerlist_lock);
 					LL_ITER itr = ll_iter_create(configured_readers);
 					while((rdr = ll_iter_next(&itr)))
 					{
@@ -7276,6 +7316,7 @@ static char *send_oscam_services(struct templatevars * vars, struct uriparams * 
 						delete_from_SIDTABBITS(&rdr->sidtabs.no, position, sidtablength);
 						delete_from_SIDTABBITS(&rdr->lb_sidtabs.ok, position, sidtablength);
 					}
+					cs_readunlock(__func__, &readerlist_lock);
 					free_sidtab(sidtab);
 					++counter;
 					break;
@@ -9089,6 +9130,7 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 	const char *cacheex_name_link_tpl = NULL;
 	tpl_addVar(vars, TPLADD, "CLIENTDESCRIPTION", "");
 
+	cs_readlock(__func__, &clientlist_lock);
 	for(cl = first_client; cl ; cl = cl->next)
 	{
 #ifdef CS_CACHEEX_AIO
@@ -9333,6 +9375,7 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 			written = 0;
 		}
 	}
+	cs_readunlock(__func__, &clientlist_lock);
 
 	float cachesum = first_client ? first_client->cwcacheexgot : 1;
 	if(cachesum < 1)
@@ -9566,6 +9609,7 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 		time_t now = time((time_t *)0);
 		const char *usr;
 		struct s_client *cl;
+		cs_readlock(__func__, &clientlist_lock);
 		for(cl = first_client; cl ; cl = cl->next)
 		{
 			if(cl->wihidden != 1)
@@ -9622,6 +9666,7 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 				}
 			}
 		}
+		cs_readunlock(__func__, &clientlist_lock);
 		return tpl_getTpl(vars, "APISTATUS");
 	}
 	else if(strcmp(getParam(params, "part"), "readerstats") == 0)
@@ -9879,6 +9924,7 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		return false;
 	}
 
+	cs_writelock(__func__, &readerlist_lock);
 	LL_ITER itr = ll_iter_create(configured_readers);
 	while((rdr = ll_iter_next(&itr)))
 		if(rdr->ph.num == R_GHTTP) { i++; } // count existing ghttp readers
@@ -9891,6 +9937,7 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		struct s_reader *newrdr;
 		if(!cs_malloc(&newrdr, sizeof(struct s_reader)))
 		{
+			cs_writeunlock(__func__, &readerlist_lock);
 			tpl_addMsg(vars, "Create reader failed!");
 			return false;
 		};
@@ -9903,6 +9950,7 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		ll_append(configured_readers, newrdr);
 		i++;
 	}
+	cs_writeunlock(__func__, &readerlist_lock);
 
 	uint16_t port = 0;
 	char *str = strstr(name, ":");
@@ -9912,7 +9960,12 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		str[0] = '\0';
 	}
 
+	LLIST *to_remove = ll_create("ghttp-remove");
+	struct s_reader *to_restart[3] = { NULL, NULL, NULL };
+	int8_t restart_cnt = 0;
+
 	i = 0;
+	cs_readlock(__func__, &readerlist_lock);
 	itr = ll_iter_create(configured_readers);
 	while((rdr = ll_iter_next(&itr)))
 	{
@@ -9920,10 +9973,7 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 		{
 			if(i > 2)   // remove superflous
 			{
-				cs_log("GHttp autoconf: removing reader %s", rdr->label);
-				inactivate_reader(rdr);
-				ll_iter_remove(&itr);
-				free_reader(rdr);
+				if(to_remove) { ll_append(to_remove, rdr); }
 			}
 			else     // reconfigure the 3 first ghttp readers
 			{
@@ -9948,17 +9998,33 @@ static bool ghttp_autoconf(struct templatevars * vars, struct uriparams * params
 				}
 				if(i == 2) { rdr->fallback = 1; }
 				else { rdr->fallback = 0; }
+				to_restart[restart_cnt++] = rdr;
 				i++;
 			}
 		}
 	}
+	cs_readunlock(__func__, &readerlist_lock);
+
+	if(to_remove)
+	{
+		itr = ll_iter_create(to_remove);
+		while((rdr = ll_iter_next(&itr)))
+		{
+			cs_log("GHttp autoconf: removing reader %s", rdr->label);
+			inactivate_reader(rdr);
+			cs_writelock(__func__, &readerlist_lock);
+			ll_remove(configured_readers, rdr);
+			cs_writeunlock(__func__, &readerlist_lock);
+			free_reader(rdr);
+		}
+		ll_destroy(&to_remove);
+	}
+
 	cs_log("GHttp autoconf: Saving %d readers", i);
 	if(write_server() != 0) { tpl_addMsg(vars, "Write Config failed!"); }
-	itr = ll_iter_create(configured_readers);
-	while((rdr = ll_iter_next(&itr)))
+	for(i = 0; i < restart_cnt; i++)
 	{
-		if(rdr->ph.num == R_GHTTP)
-			{ restart_cardreader(rdr, 1); }
+		restart_cardreader(to_restart[i], 1);
 	}
 	return true;
 }
