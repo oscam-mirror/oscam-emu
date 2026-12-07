@@ -21,10 +21,13 @@
       echo "Host: $(cat /etc/hostname)"
       echo "Version: $(cat /etc/issue)"
       echo "User: $(whoami)"
+      echo "CPUs: $(nproc)"
       echo "---------------------------------"
       echo "SETUP_BUILD_ENV: $SETUP_BUILD_ENV"
       echo "API_PROTOCOL: $API_PROTOCOL"
       echo "CROSS_BUILD_ARCH: $CROSS_BUILD_ARCH"
+      echo "MAKE_JOBS: $MAKE_JOBS"
+      echo "UPX_COMP_LEVEL: $UPX_COMP_LEVEL"
       echo "GIT_REF: $GIT_REF"
 
   #setup build environment for oscam
@@ -188,16 +191,17 @@
             CMAKE_OPT+=" -DHAVE_LIBDVBCSA=1";
             BIN_EXT+="-libdvbcsa";
         fi;
-        echo "Enabling UPX COMPRESSION...";
-        MAKE_OPT+=" USE_COMPRESS=1 COMP_LEVEL=--ultra-brute";
-        CMAKE_OPT+=" -DUSE_COMPRESS=1 -DCOMP_LEVEL=--ultra-brute";
+        UPX_LEVEL="${UPX_COMP_LEVEL:---fast}";
+        echo "Enabling UPX COMPRESSION (${UPX_LEVEL})...";
+        MAKE_OPT+=" USE_COMPRESS=1 COMP_LEVEL=${UPX_LEVEL}";
+        CMAKE_OPT+=" -DUSE_COMPRESS=1 -DCOMP_LEVEL=${UPX_LEVEL}";
         BIN_EXT+="-upx";
       else
         [ "$REMOVE_TOOLCHAIN" == "True" ] && rm -rf $HOME/toolchains/${ARCH}_generic 2>/dev/null || true;
         mkdir $HOME/toolchains $HOME/toolchains/${ARCH}_generic 2>/dev/null || true;
         if [ ! -f $HOME/toolchains/${ARCH}_generic/download.ok ]; then
             echo "Downloading cross toolchain Toolchain-${ARCH}_generic.tar.xz to '$HOME/toolchains/${ARCH}_generic'...";
-            curl --progress-bar -L "https://simplebuild.dedyn.io/toolchains/gitlab/Toolchain-${ARCH}_generic.tar.xz" | tar -xJ -C $HOME/toolchains/${ARCH}_generic;
+            (set -o pipefail; curl --fail --progress-bar -L "https://simplebuild.dedyn.io/toolchains/gitlab/Toolchain-${ARCH}_generic.tar.xz" | tar -xJ -C $HOME/toolchains/${ARCH}_generic);
             touch $HOME/toolchains/${ARCH}_generic/download.ok;
         fi;
         if [ "$ARCH" == "android12" ]; then
@@ -258,22 +262,28 @@
     - | #make build
       set -o pipefail
       PATH="$HOME/bin:$PATH"
+      MAKE_JOBS="${MAKE_JOBS:-$(( ($(nproc) + 1) / 2 ))}"
+      if [ "$MAKE_JOBS" -lt 1 ]; then MAKE_JOBS=1; fi
+      echo "Building Make target with -j${MAKE_JOBS} (nproc=$(nproc))..."
       [ ! -d build/${ARCH} ] && mkdir -p build/${ARCH}
       ./config.sh --enable all --disable $DISABLE_OPT |& tee build/${ARCH}/oscam-make-${ARCH}${BIN_EXT}.log
       [ "$ARCH" == "ancient" ] && ./config.sh --create-cert rsa 4096 ca "Test's OSCam Distribution" |& tee -a build/${ARCH}/oscam-make-${ARCH}${BIN_EXT}.log
-      make OSCAM_BIN=build/${ARCH}/oscam-make-${ARCH}${BIN_EXT} "EXTRA_CFLAGS=$CFLAGS" $MAKE_OPT |& tee -a build/${ARCH}/oscam-make-${ARCH}${BIN_EXT}.log
+      make -j"${MAKE_JOBS}" -Otarget OSCAM_BIN=build/${ARCH}/oscam-make-${ARCH}${BIN_EXT} "EXTRA_CFLAGS=$CFLAGS" $MAKE_OPT |& tee -a build/${ARCH}/oscam-make-${ARCH}${BIN_EXT}.log
       rm -f build/${ARCH}/oscam-make-${ARCH}${BIN_EXT}.debug 2>/dev/null
     - | #cmake build
       set -o pipefail
       PATH="$HOME/bin:$PATH"
+      MAKE_JOBS="${MAKE_JOBS:-$(( ($(nproc) + 1) / 2 ))}"
+      if [ "$MAKE_JOBS" -lt 1 ]; then MAKE_JOBS=1; fi
       [ ! -d build/${ARCH} ] && mkdir -p build/${ARCH}; cd build/${ARCH}
       if [ "$ARCH" == "android12" ]; then
         echo "skipped" > oscam-cmake-${ARCH}${BIN_EXT}.log;
         echo "Skipping cmake build for $ARCH!";
       else
+          echo "Building CMake target with -j${MAKE_JOBS} (nproc=$(nproc))..."
           ../../config.sh --enable all --disable $DISABLE_OPT |& tee oscam-cmake-${ARCH}${BIN_EXT}.log
           cmake $CMAKE_OPT ../.. |& tee -a oscam-cmake-${ARCH}${BIN_EXT}.log
-          make |& tee -a oscam-cmake-${ARCH}${BIN_EXT}.log
+          make -j"${MAKE_JOBS}" -Otarget |& tee -a oscam-cmake-${ARCH}${BIN_EXT}.log
           [ -f oscam ] && mv oscam oscam-cmake-${ARCH}${BIN_EXT}
           [ -f oscam-upx ] && mv oscam-upx oscam-cmake-${ARCH}${BIN_EXT}
       fi;
