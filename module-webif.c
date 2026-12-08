@@ -20,6 +20,7 @@
 #include "module-webif-tpl.h"
 #include "oscam-conf-mk.h"
 #include "oscam-config.h"
+#include "oscam-failban.h"
 #include "oscam-files.h"
 #include "oscam-garbage.h"
 #include "oscam-cache.h"
@@ -49,7 +50,6 @@ extern uint8_t cacheex_peer_id[8];
 
 extern char *entitlement_type[];
 extern char *RDR_CD_TXT[];
-int8_t isactive;
 int32_t ssl_active = 0;
 char noncekey[33];
 pthread_key_t getkeepalive;
@@ -165,6 +165,7 @@ static void setWebifTCPTimeouts(int32_t fd)
 }
 
 //initialize structs for calculating cpu-usage depending on time between refresh of status_page
+static pthread_mutex_t webif_pstat_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct pstat p_stat_cur;
 static struct pstat p_stat_old;
 
@@ -4704,6 +4705,7 @@ static char *send_oscam_user_config(struct templatevars *vars, struct uriparams 
 	int32_t casc_users2 = 0;
 	int32_t n_request = 0;
 	int existing_insert = 0;
+	int8_t isactive = 0;
 
 	for(account = cfg.account; (account); account = account->next)
 	{
@@ -6785,6 +6787,8 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 	set_ecm_info(vars);
 
 	//copy struct to p_stat_old for cpu_usage calculation
+	struct pstat p_stat_snap;
+	pthread_mutex_lock(&webif_pstat_lock);
 	p_stat_old = p_stat_cur;
 
 /*
@@ -6811,7 +6815,9 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 #else // if not linux, fill with "N/A" but probably in future gets filled also for other platforms
 	p_stat_cur.check_available = 65535;
 #endif
-	set_status_info(vars, p_stat_cur);
+	p_stat_snap = p_stat_cur;
+	pthread_mutex_unlock(&webif_pstat_lock);
+	set_status_info(vars, p_stat_snap);
 
 	if(cfg.http_showmeminfo || cfg.http_showuserinfo || cfg.http_showreaderinfo || cfg.http_showloadinfo || cfg.http_showecminfo || (cfg.http_showcacheexinfo  && config_enabled(CS_CACHEEX)) || (cfg.http_showcacheexinfo  && config_enabled(CS_CACHEEX_AIO))){
 		tpl_addVar(vars, TPLADD, "DISPLAYINFO", "visible");
@@ -8044,7 +8050,7 @@ static char *send_oscam_files(struct templatevars * vars, struct uriparams * par
 {
 	bool writable = false;
 	const struct files *entry;
-	static struct files config_files[] =
+	struct files config_files[] =
 	{
 	// id are used
 	// new entry after last entry before first ifdef entry
@@ -8364,11 +8370,13 @@ static char *send_oscam_failban(struct templatevars * vars, struct uriparams * p
 {
 	IN_ADDR_T ip2delete;
 	set_null_ip(&ip2delete);
-	LL_ITER itr = ll_iter_create(cfg.v_list);
 	V_BAN *v_ban_entry;
 	//int8_t apicall = 0; //remove before flight
 
 	if(!apicall) { setActiveMenu(vars, MNU_FAILBAN); }
+
+	cs_failban_lock();
+	LL_ITER itr = ll_iter_create(cfg.v_list);
 
 	if(strcmp(getParam(params, "action"), "delete") == 0 && !webif_deny_readonly(vars))
 	{
@@ -8447,6 +8455,7 @@ static char *send_oscam_failban(struct templatevars * vars, struct uriparams * p
 		else
 			{ tpl_addVar(vars, TPLAPPEND, "APIFAILBANROW", tpl_getTpl(vars, "APIFAILBANBIT")); }
 	}
+	cs_failban_unlock();
 	if(!apicall)
 		{ return tpl_getTpl(vars, "FAILBAN"); }
 	else
@@ -10927,7 +10936,7 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 			if(cfg.http_readonly)
 				{ tpl_addVar(vars, TPLAPPEND, "BTNDISABLED", "DISABLED"); }
 
-			i = ll_count(cfg.v_list);
+			i = cs_failban_count();
 			if(i > 0) { tpl_printf(vars, TPLADD, "FAILBANNOTIFIER", "<SPAN CLASS=\"span_notifier\">%d</SPAN>", i); }
 			tpl_printf(vars, TPLADD, "FAILBANNOTIFIERPOLL", "%d", i);
 
@@ -11254,7 +11263,10 @@ static void *http_server(void *UNUSED(d))
 	cs_lock_create(__func__, &http_lock, "http_lock", 10000);
 	init_noncelocks();
 
+	pthread_mutex_lock(&webif_pstat_lock);
 	memset(&p_stat_cur, 0x0, sizeof(p_stat_cur));
+	memset(&p_stat_old, 0x0, sizeof(p_stat_old));
+	pthread_mutex_unlock(&webif_pstat_lock);
 
 	if(pthread_key_create(&getip, NULL))
 	{
