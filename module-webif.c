@@ -2071,6 +2071,41 @@ static inline const char *webif_encode_value(struct templatevars *vars, const ch
 	return (apicall == 2) ? json_encode(vars, val) : xml_encode(vars, val);
 }
 
+static void webif_append_cdata(struct templatevars *vars, const char *varname, const char *s)
+{
+	if(!s || !s[0]) { return; }
+	size_t len = cs_strlen(s);
+	size_t extra = 0;
+	const char *p;
+	for(p = s; (p = strstr(p, "]]>")) != NULL; p += 3)
+		{ extra += 12; } /* "]]>" (3) -> "]]]]><![CDATA[>" (15) */
+	char *out;
+	if(!cs_malloc(&out, len + extra + 1)) { return; }
+	size_t i = 0, pos = 0;
+	while(i < len)
+	{
+		unsigned char c = (unsigned char)s[i];
+		if(c == ']' && i + 2 < len && s[i + 1] == ']' && s[i + 2] == '>')
+		{
+			memcpy(out + pos, "]]]]><![CDATA[>", 15);
+			pos += 15;
+			i += 3;
+		}
+		else if(c < 32 && c != '\t' && c != '\n' && c != '\r')
+		{
+			i++;
+		}
+		else
+		{
+			out[pos++] = (char)c;
+			i++;
+		}
+	}
+	out[pos] = '\0';
+	tpl_addVar(vars, TPLAPPEND, varname, out);
+	NULLFREE(out);
+}
+
 static char *send_oscam_reader(struct templatevars *vars, struct uriparams *params, int32_t apicall)
 {
 	struct s_reader *rdr;
@@ -2497,6 +2532,7 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 
 				// used only for API
 				tpl_addVar(vars, TPLADD, "APIREADERENABLED", !rdr->enable ? "0" : "1");
+				tpl_addVar(vars, TPLADD, "APIREADERTYPE", "");
 				if(cl)
 				{
 					tpl_printf(vars, TPLADD, "APIREADERTYPE", "%c", cl->typ ? cl->typ : 'x');
@@ -4151,6 +4187,7 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 	}
 
 	//Sleepsend
+	tpl_printf(vars, TPLADD, "SLEEPSENDVALUE", "%d", account->c35_sleepsend);
 	if(account->c35_sleepsend)
 	{
 		tpl_printf(vars, TPLADD, "SLEEPSEND", "selected");
@@ -4361,6 +4398,7 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 	tpl_printf(vars, TPLADD, "RESHARE",    "%d", cfg.cc_reshare);
 
 	//CCcam Ignore Reshare
+	tpl_printf(vars, TPLADD, "CCCIGNORERESHARE", "%d", account->cccignorereshare);
 	tpl_printf(vars, TPLADD, "TMP", "CCCIGNRSHRSELECTED%d", account->cccignorereshare);
 	tpl_addVar(vars, TPLADD, tpl_getVar(vars, "TMP"), "selected");
 	tpl_addVar(vars, TPLADD, "CFGIGNORERESHARE",
@@ -4368,6 +4406,7 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 			"0 - use reshare level of Server" : "1 - use reshare level of Reader or User");
 
 	//CCcam Stealth Mode
+	tpl_printf(vars, TPLADD, "CCCSTEALTH", "%d", account->cccstealth);
 	tpl_printf(vars, TPLADD, "TMP", "CCCSTEALTHSELECTED%d", account->cccstealth);
 	tpl_addVar(vars, TPLADD, tpl_getVar(vars, "TMP"), "selected");
 
@@ -5047,7 +5086,7 @@ static char *send_oscam_user_config(struct templatevars *vars, struct uriparams 
 
 			if(clientsrvid != NO_SRVID_VALUE || clientcaid != NO_CAID_VALUE)
 			{
-				lastchan = xml_encode(vars, get_servicename(latestclient, clientsrvid, clientprovid, clientcaid, channame, sizeof(channame)));
+				lastchan = (char *)webif_encode_value(vars, get_servicename(latestclient, clientsrvid, clientprovid, clientcaid, channame, sizeof(channame)), apicall);
 				tpl_addVar(vars, TPLADD, "LASTCHANNELSORT", lastchan);
 			}
 			else
@@ -5428,7 +5467,7 @@ static void print_cards(struct templatevars *vars, struct uriparams *params, str
 					tpl_printf(vars, TPLADD, "APIPROVIDERCAID", "%04X", card->caid);
 					tpl_printf(vars, TPLADD, "APIPROVIDERPROVID", "%06X", prov->prov);
 					tpl_printf(vars, TPLADD, "APIPROVIDERNUMBER", "%d", providercount);
-					tpl_addVar(vars, TPLADD, "APIPROVIDERNAME", xml_encode(vars, provider));
+					tpl_addVar(vars, TPLADD, "APIPROVIDERNAME", provider);
 					tpl_addVar(vars, TPLAPPEND, "PROVIDERLIST", tpl_getTpl(vars, "APICCCAMCARDPROVIDERBIT"));
 
 				}
@@ -5640,10 +5679,10 @@ static char *send_oscam_entitlement(struct templatevars *vars, struct uriparams 
 						tpl_printf(vars, TPLADD, "ENTCLASS", "%08X", item->class);
 						tpl_addVar(vars, TPLADD, "ENTTYPE", entitlement_type[item->type]);
 
-						char *entresname;
-						entresname = xml_encode(vars, get_tiername((uint16_t)(item->id & 0xFFFF), item->caid, tbuffer));
+						const char *entresname;
+						entresname = webif_encode_value(vars, get_tiername((uint16_t)(item->id & 0xFFFF), item->caid, tbuffer), apicall);
 						if(!tbuffer[0])
-							{ entresname = xml_encode(vars, get_provider(item->provid, item->caid, tbuffer, sizeof(tbuffer))); }
+							{ entresname = webif_encode_value(vars, get_provider(item->provid, item->caid, tbuffer, sizeof(tbuffer)), apicall); }
 						tpl_addVar(vars, TPLADD, "ENTRESNAME", entresname);
 
 						if((strcmp(getParam(params, "hideexpired"), "1") != 0) || (item->end > now))
@@ -5854,12 +5893,12 @@ static char *send_oscam_logpoll(struct templatevars * vars, struct uriparams * p
 		return tpl_getTpl(vars, "POLL");
 	}
 
+	tpl_printf(vars, TPLAPPEND, "DATA", "%s\"lines\":[", dot);
+
 	if(log_history)
 	{
 		LL_ITER it = ll_iter_create(log_history);
 		struct s_log_history *hist;
-
-		tpl_printf(vars, TPLAPPEND, "DATA", "%s\"lines\":[", dot);
 
 		dot = "";
 
@@ -6096,6 +6135,10 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 			tpl_addVar(vars, TPLADD, "CLIENTLASTRESPONSETIMEHIST", "");
 			tpl_addVar(vars, TPLADD, "UPICMISSING" , "");
 			tpl_addVar(vars, TPLADD, "ENTITLEMENTS", "");
+			tpl_addVar(vars, TPLADD, "READERNAMEENC", "");
+			tpl_addVar(vars, TPLADD, "TOTENTITLEMENTS", "");
+			tpl_addVar(vars, TPLADD, "USERENC", "");
+			tpl_addVar(vars, TPLADD, "MSVALUE", "");
 
 			if(cl->typ == 'c')
 				{ user_count_all++; }
@@ -6221,14 +6264,14 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 					if(cl->typ == 'c' || cl->typ == 'm')
 					{
 						if(cl->account && cl->account->description)
-							tpl_printf(vars, TPLADD, "CLIENTDESCRIPTION","%s(%s)",!apicall?"&#13;":"",xml_encode(vars, cl->account->description));
+							tpl_printf(vars, TPLADD, "CLIENTDESCRIPTION","%s(%s)",!apicall?"&#13;":"",webif_encode_value(vars, cl->account->description, apicall));
 						else
 							tpl_addVar(vars, TPLADD, "CLIENTDESCRIPTION", "");
 					}
 					else if(cl->typ == 'p' || cl->typ == 'r')
 					{
 						if(cl->reader && cl->reader->description)
-							tpl_printf(vars, TPLADD, "CLIENTDESCRIPTION","%s(%s)",!apicall?"&#13;":"",xml_encode(vars, cl->reader->description));
+							tpl_printf(vars, TPLADD, "CLIENTDESCRIPTION","%s(%s)",!apicall?"&#13;":"",webif_encode_value(vars, cl->reader->description, apicall));
 						else
 							tpl_addVar(vars, TPLADD, "CLIENTDESCRIPTION", "");
 					}
@@ -6396,7 +6439,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 							tpl_printf(vars, TPLADD, "MSVALUE", PRINTF_LOCAL_D, cl->cwlastresptime);
 							if(apicall)
 							{
-								tpl_addVar(vars, TPLADD, "LASTREADER", (cl->last_caid == NO_CAID_VALUE || isec > cfg.hideclient_to ) ? "" : cl->lastreader);
+								tpl_addVar(vars, TPLADD, "LASTREADER", (cl->last_caid == NO_CAID_VALUE || isec > cfg.hideclient_to ) ? "" : webif_encode_value(vars, cl->lastreader, apicall));
 								tpl_addVar(vars, TPLADD, "READERNAMEENC", urlencode(vars, cl->lastreader));
 							}
 							else
@@ -6891,7 +6934,7 @@ static char *send_oscam_status(struct templatevars * vars, struct uriparams * pa
 				}
 				else
 				{
-					tpl_addVar(vars, TPLAPPEND, "LOGHISTORY", p_txt);
+					webif_append_cdata(vars, "LOGHISTORY", p_txt);
 				}
 			}
 		}
@@ -8490,7 +8533,10 @@ static char *send_oscam_files(struct templatevars * vars, struct uriparams * par
 						truncated = true;
 						break;
 					}
-					tpl_addVar(vars, TPLAPPEND, "FILECONTENT", !apicall ? xml_encode(vars, buffer) : buffer);
+					if(!apicall)
+						{ tpl_addVar(vars, TPLAPPEND, "FILECONTENT", xml_encode(vars, buffer)); }
+					else
+						{ webif_append_cdata(vars, "FILECONTENT", buffer); }
 					total_read += strlen(buffer);
 				}
 			}
@@ -8594,10 +8640,12 @@ static char *send_oscam_failban(struct templatevars * vars, struct uriparams * p
 
 	while((v_ban_entry = ll_iter_next(&itr)))
 	{
+		int64_t gone = comp_timeb(&now, &v_ban_entry->v_time);
+		time_t v_wall = time((time_t *)0) - (time_t)(gone / 1000);
 		tpl_printf(vars, TPLADD, "IPADDRESS", "%s@%d", cs_inet_ntoa(v_ban_entry->v_ip), v_ban_entry->v_port);
 		tpl_addVar(vars, TPLADD, "VIOLATIONUSER", xml_encode(vars, v_ban_entry->info ? v_ban_entry->info : "unknown"));
-		struct tm st ;
-		localtime_r(&v_ban_entry->v_time.time, &st); // fix me, we need walltime!
+		struct tm st;
+		localtime_r(&v_wall, &st);
 		if(!apicall)
 		{
 			tpl_printf(vars, TPLADD, "VIOLATIONDATE", "%04d-%02d-%02d %02d:%02d:%02d",
@@ -8614,7 +8662,6 @@ static char *send_oscam_failban(struct templatevars * vars, struct uriparams * p
 
 		tpl_printf(vars, TPLADD, "VIOLATIONCOUNT", "%d", v_ban_entry->v_count);
 
-		int64_t gone = comp_timeb(&now, &v_ban_entry->v_time);
 		if(!apicall)
 		{
 			if(!v_ban_entry->acosc_entry)
@@ -9107,6 +9154,8 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 	char *level[] = {"NONE", "CACHE PULL", "CACHE PUSH", "REVERSE CACHE PUSH"};
 	char *getting = "<IMG SRC=\"image?i=ICARRL\" ALT=\"Getting\">";
 	char *pushing = "<IMG SRC=\"image?i=ICARRR\" ALT=\"Pushing\">";
+	const char *dir_getting = (apicall == 2) ? "getting" : getting;
+	const char *dir_pushing = (apicall == 2) ? "pushing" : pushing;
 	char *rowvariable = "";
 
 	int16_t written = 0;
@@ -9160,11 +9209,11 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 			}
 			else
 			{
-				tpl_addVar(vars, TPLADD, "NAME", cl->account->usr);
+				tpl_addVar(vars, TPLADD, "NAME", webif_encode_value(vars, cl->account->usr, apicall));
 
 				if(cl->account->description)
 				{
-					tpl_addVar(vars, TPLADD, "CLIENTDESCRIPTION", cl->account->description);
+					tpl_addVar(vars, TPLADD, "CLIENTDESCRIPTION", webif_encode_value(vars, cl->account->description, apicall));
 				}
 				else
 				{
@@ -9191,7 +9240,8 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 			tpl_printf(vars, TPLADD, "PUSHLG", "%d", cl->account->cwcacheexpushlg);
 			tpl_printf(vars, TPLADD, "REL_CACHEXHITGOT", "%.2f", (double)(cl->account->cwcacheexhit ? (double)cl->account->cwcacheexhit : 0) * 100 / (double)(cl->account->cwcacheexgot ? cl->account->cwcacheexgot : 1));
 #endif
-			tpl_addVar(vars, TPLADD, "DIRECTIONIMG", (cl->account->cacheex.mode == 3) ? getting : pushing);
+			tpl_addVar(vars, TPLADD, "DIRECTIONIMG", (cl->account->cacheex.mode == 3) ? dir_getting : dir_pushing);
+			tpl_addVar(vars, TPLADD, "ROWTYPE", "client");
 			rowvariable = "TABLECLIENTROWS";
 			written = 1;
 		}
@@ -9216,11 +9266,11 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 			}
 			else
 			{
-				tpl_addVar(vars, TPLADD, "NAME", cl->reader->label);
+				tpl_addVar(vars, TPLADD, "NAME", webif_encode_value(vars, cl->reader->label, apicall));
 
 				if(cl->reader->description)
 				{
-					tpl_addVar(vars, TPLADD, "CLIENTDESCRIPTION", cl->reader->description);
+					tpl_addVar(vars, TPLADD, "CLIENTDESCRIPTION", webif_encode_value(vars, cl->reader->description, apicall));
 				}
 				else
 				{
@@ -9248,7 +9298,8 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 			tpl_printf(vars, TPLADD, "PUSHLG", "%d", cl->cwcacheexpushlg);
 			tpl_printf(vars, TPLADD, "REL_CACHEXHITGOT", "%.2f", (double)(cl->cwcacheexhit ? (double)cl->cwcacheexhit : 0) * 100 / (double)(cl->cwcacheexgot ? cl->cwcacheexgot : 1));
 #endif
-			tpl_addVar(vars, TPLADD, "DIRECTIONIMG", (cl->reader->cacheex.mode == 3) ? pushing : getting);
+			tpl_addVar(vars, TPLADD, "DIRECTIONIMG", (cl->reader->cacheex.mode == 3) ? dir_pushing : dir_getting);
+			tpl_addVar(vars, TPLADD, "ROWTYPE", "reader");
 
 			rowvariable = "TABLEREADERROWS";
 			written = 1;
@@ -9295,7 +9346,8 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 			tpl_printf(vars, TPLADD, "PUSHLG", "%d", cl->cwcacheexpushlg);
 			tpl_printf(vars, TPLADD, "REL_CACHEXHITGOT", "%.2f", (double)(cl->cwcacheexhit ? (double)cl->cwcacheexhit : 0) * 100 / (double)(cl->cwcacheexgot ? cl->cwcacheexgot : 1));
 #endif
-			tpl_addVar(vars, TPLADD, "DIRECTIONIMG", getting);
+			tpl_addVar(vars, TPLADD, "DIRECTIONIMG", dir_getting);
+			tpl_addVar(vars, TPLADD, "ROWTYPE", "csp");
 			rowvariable = "TABLECLIENTROWS";
 			written = 1;
 		}
@@ -9321,7 +9373,7 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 				{
 					tpl_addVar(vars, TPLADD, "DIRECTIONIMG", "");
 					if(now - cacheex_stats_entry->cache_last < 20)
-						{ tpl_addVar(vars, TPLADD, "TYPE", cacheex_stats_entry->cache_direction == 0 ? pushing : getting); }
+						{ tpl_addVar(vars, TPLADD, "TYPE", cacheex_stats_entry->cache_direction == 0 ? dir_pushing : dir_getting); }
 					else
 						{ tpl_addVar(vars, TPLADD, "TYPE", ""); }
 					tpl_printf(vars, TPLADD, "NAME", "%04X@%06X:%04X", cacheex_stats_entry->cache_caid,
@@ -9350,11 +9402,12 @@ static char *send_oscam_cacheex(struct templatevars * vars, struct uriparams * p
 					tpl_addVar(vars, TPLADD, "REL_CACHEXHITGOT", "");
 #endif
 					char channame[CS_SERVICENAME_SIZE];
-					char *lastchan = xml_encode(vars, get_servicename(cl, cacheex_stats_entry->cache_srvid, cacheex_stats_entry->cache_prid, cacheex_stats_entry->cache_caid, channame, sizeof(channame)));
+					const char *lastchan = webif_encode_value(vars, get_servicename(cl, cacheex_stats_entry->cache_srvid, cacheex_stats_entry->cache_prid, cacheex_stats_entry->cache_caid, channame, sizeof(channame)), apicall);
 					tpl_addVar(vars, TPLADD, "LEVEL", lastchan);
 					if (apicall == 2)
 					{
-						tpl_printf(vars, TPLADD, "JSONDELIMITER", "%s", (delimiter > 1)?",":"");
+						tpl_printf(vars, TPLADD, "ROWID", "%d", delimiter);
+						tpl_printf(vars, TPLADD, "JSONDELIMITER", "%s", (delimiter > 0)?",":"");
 #ifdef CS_CACHEEX_AIO
 						tpl_addVar(vars, TPLAPPEND, "JSONCACHEEXBITS", tpl_getTpl(vars, "JSONCACHEEXAIOBIT"));
 #else
@@ -9447,13 +9500,11 @@ static char *send_oscam_wiki_status(struct templatevars *vars, struct uriparams 
 		return tpl_getTpl(vars, "WIKIERROR");
 	}
 
-	/* Build JSON object with status for all params in this config */
-	char json_buf[8192];
-	int pos = 0;
+	/* Build JSON object dynamically with status for all params in this config */
 	int32_t i, count = wiki_count();
 	bool first = true;
 
-	pos += snprintf(json_buf + pos, sizeof(json_buf) - pos, "{");
+	tpl_addVar(vars, TPLADD, "WIKISTATUS", "{");
 
 #ifdef COMPRESSED_WIKI
 	/* For compressed wiki, we iterate through entries but access via decompressed data */
@@ -9462,7 +9513,7 @@ static char *send_oscam_wiki_status(struct templatevars *vars, struct uriparams 
 
 	if(wiki_data)
 	{
-		for(i = 0; i < count && pos < (int)sizeof(json_buf) - 100; i++)
+		for(i = 0; i < count; i++)
 		{
 			const char *e_config = wiki_data + entries[i].config_ofs;
 			const char *e_param = wiki_data + entries[i].param_ofs;
@@ -9470,43 +9521,33 @@ static char *send_oscam_wiki_status(struct templatevars *vars, struct uriparams 
 			if(strcmp(e_config, config) != 0)
 				{ continue; }
 
-			/* Section filter is optional - include all params from this config */
-			if(!first)
-				{ pos += snprintf(json_buf + pos, sizeof(json_buf) - pos, ","); }
-			first = false;
-
 			const char *status_str = "ok";
 			if(entries[i].status == 1) status_str = "review";
 			else if(entries[i].status == 2) status_str = "missing";
 
-			pos += snprintf(json_buf + pos, sizeof(json_buf) - pos, "\"%s\":\"%s\"",
-				e_param, status_str);
+			tpl_printf(vars, TPLAPPEND, "WIKISTATUS", "%s\"%s\":\"%s\"",
+				first ? "" : ",", json_encode(vars, e_param), status_str);
+			first = false;
 		}
 	}
 #else
 	const struct wiki_entry *entries = wiki_get_entries();
-	for(i = 0; i < count && pos < (int)sizeof(json_buf) - 100; i++)
+	for(i = 0; i < count; i++)
 	{
 		if(strcmp(entries[i].config, config) != 0)
 			{ continue; }
-
-		/* Section filter is optional - include all params from this config */
-		if(!first)
-			{ pos += snprintf(json_buf + pos, sizeof(json_buf) - pos, ","); }
-		first = false;
 
 		const char *status_str = "ok";
 		if(entries[i].status == 1) status_str = "review";
 		else if(entries[i].status == 2) status_str = "missing";
 
-		pos += snprintf(json_buf + pos, sizeof(json_buf) - pos, "\"%s\":\"%s\"",
-			entries[i].param, status_str);
+		tpl_printf(vars, TPLAPPEND, "WIKISTATUS", "%s\"%s\":\"%s\"",
+			first ? "" : ",", json_encode(vars, entries[i].param), status_str);
+		first = false;
 	}
 #endif
 
-	pos += snprintf(json_buf + pos, sizeof(json_buf) - pos, "}");
-
-	tpl_addVar(vars, TPLADD, "WIKISTATUS", json_buf);
+	tpl_addVar(vars, TPLAPPEND, "WIKISTATUS", "}");
 	return tpl_getTpl(vars, "WIKISTATUSJSON");
 }
 #endif
@@ -11090,14 +11131,14 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 			else if(strcmp(result, "1"))
 			{
 				//it doesn't make sense to check for modified etagheader here as standard template has timestamp in output and so site changes on every request
-				if(pgidx == WEBIF_PAGE_API_HTML)
+				if(pgidx == WEBIF_PAGE_API_HTML || pgidx == WEBIF_PAGE_API_XML)
 					{ send_headers(f, 200, "OK", extraheader, "text/xml", 0, cs_strlen(result), NULL, 0); }
 				else if(pgidx == WEBIF_PAGE_GRAPH)
 					{ send_headers(f, 200, "OK", extraheader, "image/svg+xml", 0, cs_strlen(result), NULL, 0); }
 				else if(pgidx == WEBIF_PAGE_API_JSON)
 					{ send_headers(f, 200, "OK", extraheader, "text/javascript", 0, cs_strlen(result), NULL, 0); }
 #ifdef WEBIF_WIKI
-				else if(pgidx == WEBIF_PAGE_WIKI)
+				else if(pgidx == WEBIF_PAGE_WIKI || pgidx == WEBIF_PAGE_WIKI_STATUS)
 					{ send_headers(f, 200, "OK", extraheader, "application/json", 0, cs_strlen(result), NULL, 0); }
 #endif
 				else
