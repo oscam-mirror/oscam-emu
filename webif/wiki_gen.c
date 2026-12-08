@@ -115,7 +115,15 @@ static void readfile(const char *filename, char **data, size_t *data_len)
 	}
 
 	fseek(f, 0, SEEK_END);
-	*data_len = ftell(f);
+	long fsz = ftell(f);
+	if(fsz < 0)
+	{
+		fclose(f);
+		*data = NULL;
+		*data_len = 0;
+		return;
+	}
+	*data_len = (size_t)fsz;
 	fseek(f, 0, SEEK_SET);
 
 	*data = malloc(*data_len + 1);
@@ -237,28 +245,43 @@ static char *trim(char *str)
 	return str;
 }
 
+/* Copy text stripping CR without C-literal escaping (for raw/compressed storage) */
+static void strip_cr_copy(const char *src, char *dst, size_t dst_size)
+{
+	size_t i, j = 0;
+	if(dst_size == 0) { return; }
+	for(i = 0; src[i] && j < dst_size - 1; i++)
+	{
+		if(src[i] == '\r') { continue; }
+		dst[j++] = src[i];
+	}
+	dst[j] = '\0';
+}
+
+#ifndef USE_COMPRESSION
 /* Escape string for C string literal */
 static void escape_for_c(const char *src, char *dst, size_t dst_size)
 {
-	size_t j = 0;
-	for(size_t i = 0; src[i] && j < dst_size - 2; i++)
+	size_t i, j = 0;
+	if(dst_size == 0) { return; }
+	for(i = 0; src[i] && j < dst_size - 1; i++)
 	{
 		switch(src[i])
 		{
 		case '\n':
-			if(j < dst_size - 3) { dst[j++] = '\\'; dst[j++] = 'n'; }
+			if(j < dst_size - 2) { dst[j++] = '\\'; dst[j++] = 'n'; }
 			break;
 		case '\r':
 			/* Skip CR */
 			break;
 		case '\t':
-			if(j < dst_size - 3) { dst[j++] = '\\'; dst[j++] = 't'; }
+			if(j < dst_size - 2) { dst[j++] = '\\'; dst[j++] = 't'; }
 			break;
 		case '\\':
-			if(j < dst_size - 3) { dst[j++] = '\\'; dst[j++] = '\\'; }
+			if(j < dst_size - 2) { dst[j++] = '\\'; dst[j++] = '\\'; }
 			break;
 		case '"':
-			if(j < dst_size - 3) { dst[j++] = '\\'; dst[j++] = '"'; }
+			if(j < dst_size - 2) { dst[j++] = '\\'; dst[j++] = '"'; }
 			break;
 		default:
 			dst[j++] = src[i];
@@ -266,6 +289,14 @@ static void escape_for_c(const char *src, char *dst, size_t dst_size)
 		}
 	}
 	dst[j] = '\0';
+}
+#endif
+
+static bool is_code_fence(const char *line)
+{
+	while(isspace((unsigned char)*line))
+		{ line++; }
+	return strncmp(line, "```", 3) == 0;
 }
 
 /*
@@ -439,7 +470,7 @@ static void add_wiki_entry(const char *param, const char *config, const char *se
 	if(text_copy)
 	{
 		char *trimmed = trim(text_copy);
-		escape_for_c(trimmed, e->text, MAX_TEXT_LEN);
+		strip_cr_copy(trimmed, e->text, MAX_TEXT_LEN);
 		free(text_copy);
 	}
 	else
@@ -471,13 +502,29 @@ static void parse_wiki_file(const char *filepath)
 	char current_text[MAX_TEXT_LEN] = "";
 	int text_pos = 0;
 	bool in_param = false;
+	bool in_code_fence = false;
 
 	while(fgets(line, sizeof(line), f))
 	{
 		char param_name[MAX_PARAM_LEN];
 		char section_name[MAX_SECTION_LEN];
 
-		if(is_param_heading(line, param_name, sizeof(param_name)))
+		if(is_code_fence(line))
+		{
+			in_code_fence = !in_code_fence;
+			if(in_param)
+			{
+				int line_len = strlen(line);
+				if(text_pos + line_len < MAX_TEXT_LEN - 1)
+				{
+					memcpy(current_text + text_pos, line, line_len);
+					text_pos += line_len;
+				}
+			}
+			continue;
+		}
+
+		if(!in_code_fence && is_param_heading(line, param_name, sizeof(param_name)))
 		{
 			/* Save previous parameter if exists */
 			if(in_param && current_param[0] && text_pos > 0)
@@ -492,7 +539,7 @@ static void parse_wiki_file(const char *filepath)
 			current_text[0] = '\0';
 			in_param = true;
 		}
-		else if(is_section_heading(line, section_name, sizeof(section_name)))
+		else if(!in_code_fence && is_section_heading(line, section_name, sizeof(section_name)))
 		{
 			/* Save current parameter before section change */
 			if(in_param && current_param[0] && text_pos > 0)
@@ -513,7 +560,7 @@ static void parse_wiki_file(const char *filepath)
 		else if(in_param)
 		{
 			/* Check for end of parameter section (separator) */
-			if(is_separator(line))
+			if(!in_code_fence && is_separator(line))
 			{
 				/* Save current parameter */
 				if(current_param[0] && text_pos > 0)
@@ -548,38 +595,38 @@ static void parse_wiki_file(const char *filepath)
 	fclose(f);
 }
 
-/* Scan wiki directory for markdown files */
+/* Scan wiki directory for markdown files in deterministic sorted order */
 static void scan_wiki_directory(const char *dirpath)
 {
-	DIR *dir = opendir(dirpath);
-	if(!dir)
+	struct dirent **entries = NULL;
+	int n = scandir(dirpath, &entries, NULL, alphasort);
+	if(n < 0)
 	{
 		fprintf(stderr, "Warning: Cannot open wiki directory %s: %s\n", dirpath, strerror(errno));
 		return;
 	}
 
 	unsigned int file_count = 0;
-	struct dirent *entry;
-	while((entry = readdir(dir)) != NULL)
+	int i;
+	for(i = 0; i < n; i++)
 	{
+		const char *dname = entries[i]->d_name;
 		/* Skip hidden files and directories */
-		if(entry->d_name[0] == '.')
-			{ continue; }
-
-		/* Check for .md extension */
-		size_t len = strlen(entry->d_name);
-		if(len < 4 || strcmp(entry->d_name + len - 3, ".md") != 0)
-			{ continue; }
-
-		/* Build full path */
-		char filepath[512];
-		snprintf(filepath, sizeof(filepath), "%s/%s", dirpath, entry->d_name);
-
-		parse_wiki_file(filepath);
-		file_count++;
+		if(dname[0] != '.')
+		{
+			/* Check for .md extension */
+			size_t len = strlen(dname);
+			if(len >= 4 && strcmp(dname + len - 3, ".md") == 0)
+			{
+				char filepath[512];
+				snprintf(filepath, sizeof(filepath), "%s/%s", dirpath, dname);
+				parse_wiki_file(filepath);
+				file_count++;
+			}
+		}
+		free(entries[i]);
 	}
-
-	closedir(dir);
+	free(entries);
 
 	printf("WIKI\tParsed %u markdown files in %s\n", file_count, dirpath);
 }
@@ -766,8 +813,16 @@ static void generate_source(void)
 		fprintf(output_file, "\t{ .param_ofs=%5u, .config_ofs=%5u, .section_ofs=%5u, .text_ofs=%5u, .status=%d }, /* %s.%s.%s */\n",
 				e->param_ofs, e->config_ofs, e->section_ofs, e->text_ofs, e->status, e->config, e->section, e->param);
 #else
+		char esc_param[MAX_PARAM_LEN * 2];
+		char esc_config[MAX_CONFIG_LEN * 2];
+		char esc_section[MAX_SECTION_LEN * 2];
+		char esc_text[MAX_TEXT_LEN * 2];
+		escape_for_c(e->param, esc_param, sizeof(esc_param));
+		escape_for_c(e->config, esc_config, sizeof(esc_config));
+		escape_for_c(e->section, esc_section, sizeof(esc_section));
+		escape_for_c(e->text, esc_text, sizeof(esc_text));
 		fprintf(output_file, "\t{ .param = \"%s\", .config = \"%s\", .section = \"%s\", .text = \"%s\", .status = %d },\n",
-				e->param, e->config, e->section, e->text, e->status);
+				esc_param, esc_config, esc_section, esc_text, e->status);
 #endif
 	}
 	fprintf(output_file, "};\n");
