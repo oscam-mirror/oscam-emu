@@ -22,11 +22,26 @@ function runReloadCounter() {
 };
 
 function initDoc() {
+	if (typeof counterfull === 'undefined' || !counterfull) return;
 	if (oReloadTimer) window.clearInterval(oReloadTimer);
-	oReloadTimer = window.setInterval("reloadDocument();", counterfull * 1000);
+	oReloadTimer = window.setInterval(reloadDocument, counterfull * 1000);
 	if (oCounterTimer) window.clearInterval(oCounterTimer);
-	oCounterTimer = window.setInterval("runReloadCounter();", 1000);
+	oCounterTimer = window.setInterval(runReloadCounter, 1000);
 };
+
+/* Helpers matching server-side application/x-www-form-urlencoded encoding (+ for spaces) */
+function decodeFormComponent(str) {
+	if (str == null) return '';
+	try {
+		return decodeURIComponent(String(str).replace(/\+/g, ' '));
+	} catch (e) {
+		return String(str).replace(/\+/g, ' ');
+	}
+}
+
+function encodeFormComponent(str) {
+	return encodeURIComponent(String(str == null ? '' : str)).replace(/%20/g, '+');
+}
 
 /* Function for add new reader/user in readers.html/userconfig.html */
 function addinsert() {
@@ -38,7 +53,8 @@ function addinsert() {
 
 /* Function for add new reader/user in readers.html/userconfig.html  */
 function chkinsert(chkvalue) {
-	if(existing_inserts.indexOf(encodeURIComponent(chkvalue))!=-1){
+	if (existing_inserts.indexOf(encodeURIComponent(chkvalue)) != -1 ||
+		existing_inserts.indexOf(encodeFormComponent(chkvalue)) != -1) {
 		alert('Entry "' + chkvalue + '" already exists!');
 		return false;
 	}
@@ -46,11 +62,12 @@ function chkinsert(chkvalue) {
 
 /* Function for del entry in readers.html/userconfig.html  */
 function cleaninsert(deleteinsert) {
+	var target = decodeFormComponent(deleteinsert);
 	var tmp_array = existing_inserts.slice();
 	existing_inserts.length = 0;
 	var i2 = 0;
 	for (var i = 0; i < tmp_array.length; i++) {
-		if (tmp_array[i] != deleteinsert){
+		if (tmp_array[i] != deleteinsert && decodeFormComponent(tmp_array[i]) != target) {
 			existing_inserts[i2] = tmp_array[i];
 			i2++;
 		}
@@ -195,7 +212,7 @@ $(function () {
 	$("#add1regex").click(function () {
 		if (MAX_SEARCH_PATTERN > 98) return;
 		MAX_SEARCH_PATTERN++;
-		localStorage.MAX_SEARCH_PATTERN = MAX_SEARCH_PATTERN;
+		if (!nostorage) localStorage.MAX_SEARCH_PATTERN = MAX_SEARCH_PATTERN;
 		var i = MAX_SEARCH_PATTERN;
 		var beep_disabled = ' disabled="disabled" title="Not supported by your browser"';
 		var contextClass = (window.AudioContext || window.webkitAudioContext || window.mozAudioContext || window.oAudioContext || window.msAudioContext);
@@ -213,19 +230,25 @@ $(function () {
 		var i = MAX_SEARCH_PATTERN;
 		if (i < 2) return;
 		if ($('#regex' + i).val() != '') if (!confirm('Search' + i + ' is not empty! Delete?')) return;
+		var colorPalette = $('#color' + i).data('paletteId');
+		var fcolorPalette = $('#fcolor' + i).data('paletteId');
+		if (colorPalette) $('#' + colorPalette).remove();
+		if (fcolorPalette) $('#' + fcolorPalette).remove();
 		$("#regexrow" + i).remove();
-		localStorage.removeItem('regex' + i);
-		localStorage.removeItem('color' + i);
-		localStorage.removeItem('fcolor' + i);
-		localStorage.removeItem('whitelisted' + i);
-		localStorage.removeItem('hidden' + i);
-		localStorage.removeItem('beep' + i);
+		if (!nostorage) {
+			localStorage.removeItem('regex' + i);
+			localStorage.removeItem('color' + i);
+			localStorage.removeItem('fcolor' + i);
+			localStorage.removeItem('whitelisted' + i);
+			localStorage.removeItem('hidden' + i);
+			localStorage.removeItem('beep' + i);
+		}
 		MAX_SEARCH_PATTERN--;
-		localStorage.MAX_SEARCH_PATTERN = MAX_SEARCH_PATTERN;
+		if (!nostorage) localStorage.MAX_SEARCH_PATTERN = MAX_SEARCH_PATTERN;
 	});
 
 	$("#regexok").click(function () {
-
+		if (nostorage) return;
 		for (var i = 1; i < MAX_SEARCH_PATTERN + 1; i++) {
 			var pattern = $('#regex' + i).val();
 			if (pattern) {
@@ -257,19 +280,21 @@ $(function () {
 				$('#fcolor' + i).val($('.colorPicker_def_fcolor').css('color'));
 				$('#fcolor' + i).change();
 				$('#beep' + i).prop('checked', false);
-				localStorage['regex' + i] = '';
-				localStorage['color' + i] = '';
-				localStorage['fcolor' + i] = '';
-				localStorage['whitelisted' + i] = '0';
-				localStorage['hidden' + i] = '0';
-				localStorage['beep' + i] = '0';
+				if (!nostorage) {
+					localStorage['regex' + i] = '';
+					localStorage['color' + i] = '';
+					localStorage['fcolor' + i] = '';
+					localStorage['whitelisted' + i] = '0';
+					localStorage['hidden' + i] = '0';
+					localStorage['beep' + i] = '0';
+				}
 			}
 		}
 
 	});
 
 	$(".sizemls a, .sizeml a").click(function () {
-		maxloglines = parseInt($(this).attr('sendval'));
+		maxloglines = parseInt($(this).attr('sendval'), 10);
 		$("#sizemfrom").text(' Switch displayed log lines from ' + maxloglines + ' to ');
 		for (var i = 32; i <= 1024; i *= 2) {
 			$("#sizem" + i).attr('class', (maxloglines == i) ? 'sizemls' : 'sizeml');
@@ -278,21 +303,28 @@ $(function () {
 	});
 
 	$(".debugls a, .debugl a").click(function () {
-		parameters = parameters + "&debug=" + $(this).attr('sendval');
+		var sendval = $(this).attr('sendval');
+		parameters = parameters.replace(/&debug=[^&]*/g, '') + "&debug=" + encodeURIComponent(sendval);
 		return false;
 	});
 
 	$("#savelog").on('click', function (event) {
+		event.preventDefault();
 		var txt = '';
-		$("#livelogdata li").each(function (i) {
+		$("#livelogdata li").each(function () {
 			txt += $(this).text() + '\n';
 		});
-		// Data URI
-		txtData = 'data:application/txt;charset=utf-8,' + encodeURIComponent(txt);
-		$(this).attr({
-			'href': txtData,
-			'target': '_blank'
-		});
+		if (window.Blob && window.URL && window.URL.createObjectURL) {
+			var blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
+			var url = window.URL.createObjectURL(blob);
+			var a = document.createElement('a');
+			a.href = url;
+			a.download = 'oscam-livelog.log';
+			document.body.appendChild(a);
+			a.click();
+			document.body.removeChild(a);
+			setTimeout(function () { window.URL.revokeObjectURL(url); }, 1000);
+		}
 	});
 
 	$("#showhidesettings").click(function () {
@@ -342,79 +374,78 @@ $(function () {
 	// switch reader ON/OFF
 	$("a.switchreader").click(function (e) {
 		e.preventDefault();
-		var parameters_old = parameters;
-		parameters += '&label=' + $(this).data('reader-name') + '&action=' + $(this).data('next-action');
-		var rowid = '#' + $(this).data('md5');
-		var img = $(this).children("img");
-		waitForMsg();
-		if ($(this).data('next-action') == 'enable') {
-			$(this).data('next-action', 'disable').attr('title', 'Disable Reader: ' + $(this).data('reader-name') + $(this).data('desc'));
-			$(rowid).attr('class', 'enabledreader');
-			img.attr('src', 'image?i=ICDIS').attr('alt', 'Disable');
-		} else {
-			$(this).data('next-action', 'enable').attr('title', 'Enable Reader: ' + $(this).data('reader-name') + $(this).data('desc'));
-			$(rowid).attr('class', 'disabledreader');
-			img.attr('src', 'image?i=ICENA').attr('alt', 'Enable');
-		}
-		parameters = parameters_old;
+		var $link = $(this);
+		var extra = '&label=' + encodeURIComponent($link.data('reader-name')) + '&action=' + encodeURIComponent($link.data('next-action'));
+		var rowid = '#' + $link.data('md5');
+		var img = $link.children("img");
+		waitForMsg(extra, function () {
+			if ($link.data('next-action') == 'enable') {
+				$link.data('next-action', 'disable').attr('title', 'Disable Reader: ' + $link.data('reader-name') + $link.data('desc'));
+				$(rowid).attr('class', 'enabledreader');
+				img.attr('src', 'image?i=ICDIS').attr('alt', 'Disable');
+			} else {
+				$link.data('next-action', 'enable').attr('title', 'Enable Reader: ' + $link.data('reader-name') + $link.data('desc'));
+				$(rowid).attr('class', 'disabledreader');
+				img.attr('src', 'image?i=ICENA').attr('alt', 'Enable');
+			}
+		});
 	});
 
 	// delete reader
 	$("a.deletereader").click(function (e) {
 		e.preventDefault();
-		if (confirm("Delete Reader " + $(this).data('reader-name') + "?")) {
-			var parameters_old = parameters;
-			parameters += '&label=' + $(this).data('reader-name') + '&action=' + $(this).data('next-action');
-			cleaninsert($(this).data('reader-name'));
-			waitForMsg();
-			parameters = parameters_old;
-			$('#' + $(this).data('md5')).fadeOut('slow');
+		var $link = $(this);
+		if (confirm("Delete Reader " + $link.data('reader-name') + "?")) {
+			var extra = '&label=' + encodeURIComponent($link.data('reader-name')) + '&action=' + encodeURIComponent($link.data('next-action'));
+			waitForMsg(extra, function () {
+				cleaninsert($link.data('reader-name'));
+				$('#' + $link.data('md5')).fadeOut('slow', function () { $(this).remove(); });
+			});
 		}
 	});
 
 	// switch user ON/OFF
 	$("a.switchuser").click(function (e) {
 		e.preventDefault();
-		var parameters_old = parameters;
-		parameters += '&user=' + $(this).data('user-name') + '&action=' + $(this).data('next-action');
-		var rowid = '#' + $(this).data('md5');
-		var img = $(this).children("img");
-		waitForMsg();
-		if ($(this).data('next-action') == 'enable') {
-			$(this).data('next-action', 'disable').attr('title', 'Disable User: ' + $(this).data('user-name') + $(this).data('desc'));
-			$(rowid).attr('class', 'offline');
-			$(rowid + ' > td.usercol2').text('offline');
-			img.attr('src', 'image?i=ICDIS').attr('alt', 'Disable');
-		} else {
-			$(this).data('next-action', 'enable').attr('title', 'Enable User: ' + $(this).data('user-name') + $(this).data('desc'));
-			$(rowid).attr('class', 'disabled');
-			$(rowid + ' > td.usercol2').text('offline (disabled)');
-			img.attr('src', 'image?i=ICENA').attr('alt', 'Enable');
-		}
-		parameters = parameters_old;
+		var $link = $(this);
+		var extra = '&user=' + encodeURIComponent($link.data('user-name')) + '&action=' + encodeURIComponent($link.data('next-action'));
+		var rowid = '#' + $link.data('md5');
+		var img = $link.children("img");
+		waitForMsg(extra, function () {
+			if ($link.data('next-action') == 'enable') {
+				$link.data('next-action', 'disable').attr('title', 'Disable User: ' + $link.data('user-name') + $link.data('desc'));
+				$(rowid).attr('class', 'offline');
+				$(rowid + ' > td.usercol2').text('offline');
+				img.attr('src', 'image?i=ICDIS').attr('alt', 'Disable');
+			} else {
+				$link.data('next-action', 'enable').attr('title', 'Enable User: ' + $link.data('user-name') + $link.data('desc'));
+				$(rowid).attr('class', 'disabled');
+				$(rowid + ' > td.usercol2').text('offline (disabled)');
+				img.attr('src', 'image?i=ICENA').attr('alt', 'Enable');
+			}
+		});
 	});
 
 	// reset user stats
 	$("a.resetuser").click(function (e) {
 		e.preventDefault();
-		if (confirm("Reset Stats for " + $(this).data('user-name') + "?")) {
-			var parameters_old = parameters;
-			parameters += '&user=' + $(this).data('user-name') + '&action=' + $(this).data('next-action');
-			waitForMsg();
-			parameters = parameters_old;
+		var $link = $(this);
+		if (confirm("Reset Stats for " + $link.data('user-name') + "?")) {
+			var extra = '&user=' + encodeURIComponent($link.data('user-name')) + '&action=' + encodeURIComponent($link.data('next-action'));
+			waitForMsg(extra);
 		}
 	});
 
 	// delete user
 	$("a.deleteuser").click(function (e) {
 		e.preventDefault();
-		if (confirm("Delete User " + $(this).data('user-name') + "?")) {
-			var parameters_old = parameters;
-			parameters += '&user=' + $(this).data('user-name') + '&action=' + $(this).data('next-action');
-			cleaninsert($(this).data('user-name'));
-			waitForMsg();
-			parameters = parameters_old;
-			$('#' + $(this).data('md5')).fadeOut('slow');
+		var $link = $(this);
+		if (confirm("Delete User " + $link.data('user-name') + "?")) {
+			var extra = '&user=' + encodeURIComponent($link.data('user-name')) + '&action=' + encodeURIComponent($link.data('next-action'));
+			waitForMsg(extra, function () {
+				cleaninsert($link.data('user-name'));
+				$('#' + $link.data('md5')).fadeOut('slow', function () { $(this).remove(); });
+			});
 		}
 	});
 
@@ -895,18 +926,24 @@ function getLogColor(text) {
 
 	for (var i = 1; i < MAX_SEARCH_PATTERN + 1; i++) {
 		var pattern = localStorage['regex' + i];
+		if (!pattern) continue;
 		var color = localStorage['color' + i];
 		var fcolor = localStorage['fcolor' + i];
 		var hidden = localStorage['hidden' + i];
 		var beep = localStorage['beep' + i];
-		var regex = new RegExp(pattern);
-		if (pattern && (pattern != '') && (regex.exec(text))) {
+		var regex;
+		try {
+			regex = new RegExp(pattern);
+		} catch (e) {
+			continue;
+		}
+		if (regex.exec(text)) {
 			return {
 				color: color,
 				fcolor: fcolor,
 				hidden: hidden,
 				beep: beep
-			}
+			};
 		}
 	}
 	return null;
@@ -923,14 +960,20 @@ function isWhitelisted(text) {
 
 	var numwhite = 0;
 	for (var i = 1; i < MAX_SEARCH_PATTERN + 1; i++) {
-		numwhite += parseInt(localStorage['whitelisted' + i]);
+		numwhite += (parseInt(localStorage['whitelisted' + i], 10) || 0);
 	}
 	if (numwhite > 0) {
 		for (var i = 1; i < MAX_SEARCH_PATTERN + 1; i++) {
 			var whitelisted = localStorage['whitelisted' + i];
 			var pattern = localStorage['regex' + i];
-			var regex = new RegExp(pattern);
-			if (pattern && (pattern != '') && (whitelisted == '1') && (regex.exec(text))) {
+			if (!pattern || whitelisted != '1') continue;
+			var regex;
+			try {
+				regex = new RegExp(pattern);
+			} catch (e) {
+				continue;
+			}
+			if (regex.exec(text)) {
 				return 1;
 			}
 		}
@@ -946,60 +989,61 @@ function isWhitelisted(text) {
 function updateLogpage(data) {
 
 	lockpoll = 1;
-
-	if (data.oscam.debug) {
-		setDebuglevel(data.oscam.debug, data.oscam.maxdebug);
-	}
-	if (data.oscam.logdisabled) {
-		stoppoll = 1;
-		$("#livelogdata").append('<li>Log is disabled</li>\n');
-	}
-
-	$.each(data.oscam.lines, function (i, item) {
-
-		if (isWhitelisted(Base64.decode(item.line))) {
-			var newcolor = getLogColor(Base64.decode(item.line));
-			var newline = $('<li class="' + decodeURIComponent(item.usr) + '">' + Base64.decode(item.line) + '</li>\n');
-			var hiddenline = 0;
-			if (newcolor) {
-				if (newcolor.hidden != '1') {
-					if (newcolor.color && newcolor.color != '') {
-						newline.css('background-color', newcolor.color);
-					}
-					if (newcolor.fcolor && newcolor.fcolor != '') {
-						newline.css('color', newcolor.fcolor);
-					}
-					$("#livelogdata").append(newline);
-					if (newcolor.beep == 1) {
-						beep(50, 1000, 0.2);
-					}
-				} else {
-					hiddenline = 1;
-				}
-			} else {
-				$("#livelogdata").append(newline);
-			}
-
-			if (!hiddenline) {
-				if ($("#livelog:hover").length) {
-					$('#livelog').stop(true);
-				} else {
-					$("#livelog").scrollTop($("#livelog").prop("scrollHeight"));
-				}
-			}
+	try {
+		if (data.oscam.debug) {
+			setDebuglevel(data.oscam.debug, data.oscam.maxdebug);
 		}
-		parameters = "?lastid=" + item.id;
-	});
+		if (data.oscam.logdisabled) {
+			stoppoll = 1;
+			$("#livelogdata").append('<li>Log is disabled</li>\n');
+		}
 
-	var len = $("#livelogdata li").length;
-	if (len > maxloglines) {
-		$("#livelogdata li").slice(0, len - maxloglines).remove();
+		$.each(data.oscam.lines, function (i, item) {
+			var decodedLine = Base64.decode(item.line);
+			if (isWhitelisted(decodedLine)) {
+				var newcolor = getLogColor(decodedLine);
+				var newline = $('<li>').addClass(decodeFormComponent(item.usr)).html(decodedLine);
+				var hiddenline = 0;
+				if (newcolor) {
+					if (newcolor.hidden != '1') {
+						if (newcolor.color && newcolor.color != '') {
+							newline.css('background-color', newcolor.color);
+						}
+						if (newcolor.fcolor && newcolor.fcolor != '') {
+							newline.css('color', newcolor.fcolor);
+						}
+						$("#livelogdata").append(newline);
+						if (newcolor.beep == 1) {
+							beep(50, 1000, 0.2);
+						}
+					} else {
+						hiddenline = 1;
+					}
+				} else {
+					$("#livelogdata").append(newline);
+				}
+
+				if (!hiddenline) {
+					if ($("#livelog:hover").length) {
+						$('#livelog').stop(true);
+					} else {
+						$("#livelog").scrollTop($("#livelog").prop("scrollHeight"));
+					}
+				}
+			}
+			parameters = "?lastid=" + item.id;
+		});
+
+		var len = $("#livelogdata li").length;
+		if (len > maxloglines) {
+			$("#livelogdata li").slice(0, len - maxloglines).remove();
+		}
+
+		// update footer
+		updateFooter(data);
+	} finally {
+		lockpoll = 0;
 	}
-
-	// update footer
-	updateFooter(data);
-
-	lockpoll = 0;
 
 }
 
@@ -1166,7 +1210,7 @@ function updateStatuspage(data) {
 				edit1 = 'readerconfig.html?label=';
 				break;
 			}
-			name3 = decodeURIComponent(name2);
+			name3 = decodeFormComponent(name2);
 			var descText = item.desc ? '\n' + item.desc.replace('&#13;', '') : '';
 
 			if (!is_nopoll('statuscol0')) {
@@ -1219,7 +1263,7 @@ function updateStatuspage(data) {
 			if (!is_nopoll('statuscol13')) {
 				$(uid + " > td.statuscol13").append($('<a>', {
 					href: 'files.html?file=' + data.oscam.srvidfile,
-					title: item.request
+					title: (item.request.chname || '') + (item.request.chprovider || '')
 				}));
 			}
 
@@ -1255,7 +1299,7 @@ function updateStatuspage(data) {
 			}
 
 			if (!is_nopoll('statuscol4')) {
-				var anonName = decodeURIComponent(item.name_enc);
+				var anonName = decodeFormComponent(item.name_enc);
 				if (data.oscam.piconenabled == "1" && !item.upicmissing) {
 					$(uid + " > td.statuscol4").empty().append(
 						$('<a>', {
@@ -1283,16 +1327,21 @@ function updateStatuspage(data) {
 				$(uid + " > td.statuscol5").text('OFF').attr('class', 'statuscol5 statuscol5OFF');
 				break;
 			case '-1':
-				$(uid + " > td.statuscol5").html('<a class="tooltip" href="#">ON<span>' + item.aufmt + '</span></a>').attr('class', 'statuscol5 statuscol5ON');
+				$(uid + " > td.statuscol5").empty().append(
+					$('<a class="tooltip" href="#">').text('ON').append($('<span>').text(item.aufmt))
+				).attr('class', 'statuscol5 statuscol5ON');
 				break;
 			default:
-				$(uid + " > td.statuscol5").html('<a class="tooltip" href="#">ACTIVE<span>' + item.aufmt + '</span></a>').attr('class', 'statuscol5 statuscol5ACTIVE');
+				$(uid + " > td.statuscol5").empty().append(
+					$('<a class="tooltip" href="#">').text('ACTIVE').append($('<span>').text(item.aufmt))
+				).attr('class', 'statuscol5 statuscol5ACTIVE');
 				break;
 			}
 		}
 
 		if (!is_nopoll('statuscol4')) {
-			$(uid + " > td.statuscol4").attr('title', decodeURIComponent(item.type == 'c' ? item.name_enc : item.rname_enc) + (item.desc ? '\n' + item.desc.replace('&#13;', '') : ''));
+			var titleEnc = (item.type == 'c' || item.type == 'm') ? item.name_enc : item.rname_enc;
+			$(uid + " > td.statuscol4").attr('title', decodeFormComponent(titleEnc) + (item.desc ? '\n' + item.desc.replace('&#13;', '') : ''));
 		}
 		if (!is_nopoll('statuscol7')) {
 			$(uid + " > td.statuscol7").text(item.connection.ip);
@@ -1355,8 +1404,8 @@ function updateStatuspage(data) {
 				if (item.request.chname && item.request.srvid != '0000') {
 					var chLink = $('<a>', {
 						href: 'files.html?file=' + data.oscam.srvidfile,
-						title: item.request.chname + item.request.chprovider
-					}).html(item.request.chname + item.request.chprovider);
+						title: (item.request.chname || '') + (item.request.chprovider || '')
+					}).text((item.request.chname || '') + (item.request.chprovider || ''));
 					$(uid + " > td.statuscol13").empty().append(chLink);
 				} else {
 					$(uid + " > td.statuscol13").empty();
@@ -1371,7 +1420,7 @@ function updateStatuspage(data) {
 				var value = item.type == 'c' ? (item.request.answered ? item.request.answered + ' (' + item.request.msvalue + ' ms)' : '') : item.request.lbvalue;
 				if (data.oscam.lbdefined) {
 					var label = item.rname_enc.replace('+%28cache%29', '');
-					var name = item.type == 'c' ? item.request.answered.replace(' (cache)', '') : decodeURIComponent(label);
+					var name = item.type == 'c' ? item.request.answered.replace(' (cache)', '') : decodeFormComponent(label);
 					if (!$(uid + " > td.statuscol14 > a").length) {
 						$(uid + " > td.statuscol14")
 							.empty()
@@ -1405,25 +1454,41 @@ function updateStatuspage(data) {
 		}
 
 		if (!is_nopoll('statuscol16')) {
-			var entitlement = '';
+			var $cell16 = $(uid + " > td.statuscol16");
+			var gboxExistingLink = null;
+			if (item.type == 'p' && item.protocol.indexOf('gbox') > -1) {
+				var $existingAnchor = $cell16.children('a').first();
+				if ($existingAnchor.length) {
+					gboxExistingLink = $existingAnchor.clone();
+				}
+			}
+
+			$cell16.empty().append(document.createTextNode(item.connection.status));
 
 			switch (item.type) {
 			case 'r':
 				// entitlement for native cards
-
 				var activeentitlements = item.connection.entitlements.length;
+				$cell16.append($('<br>'));
 				if (activeentitlements > 0) {
-					entitlement += '<br><a href="entitlements.html?label=' + item.rname_enc + '&hideexpired=1" class="tooltip">';
-					entitlement += '(' + activeentitlements + ' entitlement' + ((activeentitlements != 1) ? 's)' : ')');
-					entitlement += '<span>';
-					$.each(item.connection.entitlements, function (i, obj) {
-						entitlement += obj.caid + ':' + obj.provid + '<br>' + obj.exp + '<br><br>';
+					var $rSpan = $('<span>');
+					$.each(item.connection.entitlements, function (idx, obj) {
+						if (idx > 0) $rSpan.append($('<br>'), $('<br>'));
+						$rSpan.append(document.createTextNode(obj.caid + ':' + obj.provid), $('<br>'), document.createTextNode(obj.exp));
 					});
-					entitlement = entitlement.substring(0, entitlement.length - 4);
-					entitlement += '</span></a>';
+					$cell16.append(
+						$('<a>', {
+							href: 'entitlements.html?label=' + item.rname_enc + '&hideexpired=1',
+							'class': 'tooltip'
+						}).text('(' + activeentitlements + ' entitlement' + ((activeentitlements != 1) ? 's)' : ')')).append($rSpan)
+					);
 				} else {
-					entitlement += '<br><a href="entitlements.html?label=';
-					entitlement += item.rname_enc + '&hideexpired=1" class="tooltip1">(no entitlements)<span>No active entitlements found</span></a>';
+					$cell16.append(
+						$('<a>', {
+							href: 'entitlements.html?label=' + item.rname_enc + '&hideexpired=1',
+							'class': 'tooltip1'
+						}).text('(no entitlements)').append($('<span>').text('No active entitlements found'))
+					);
 				}
 				break;
 
@@ -1431,30 +1496,31 @@ function updateStatuspage(data) {
 				if (item.connection.entitlements.length > 0 && item.protocol.indexOf('cccam') > -1) {
 					// cccam
 					var entobj = item.connection.entitlements[0];
-					entitlement += '<br><a href="entitlements.html?label=' + item.rname_enc + '" class="tooltip' + entobj.cccreshare + '">';
-					entitlement += '(' + entobj.locals + ' of ' + entobj.cccount + ' card' + (entobj.cccount > 1 ? "s" : "") + ')';
-					entitlement += '<span>card_count=' + entobj.cccount + '<br>';
-					entitlement += 'hop1=' + entobj.ccchop1 + '<br>';
-					entitlement += 'hop2=' + entobj.ccchop2 + '<br>';
-					entitlement += 'hopx=' + entobj.ccchopx + '<br>';
-					entitlement += 'currenthops=' + entobj.ccccurr + '<br><br>';
-					entitlement += 'reshare0=' + entobj.cccres0 + '<br>';
-					entitlement += 'reshare1=' + entobj.cccres1 + '<br>';
-					entitlement += 'reshare2=' + entobj.cccres2 + '<br>';
-					entitlement += 'resharex=' + entobj.cccresx + '</span></a>';
+					var $pSpan = $('<span>')
+						.append(document.createTextNode('card_count=' + entobj.cccount), $('<br>'))
+						.append(document.createTextNode('hop1=' + entobj.ccchop1), $('<br>'))
+						.append(document.createTextNode('hop2=' + entobj.ccchop2), $('<br>'))
+						.append(document.createTextNode('hopx=' + entobj.ccchopx), $('<br>'))
+						.append(document.createTextNode('currenthops=' + entobj.ccccurr), $('<br>'), $('<br>'))
+						.append(document.createTextNode('reshare0=' + entobj.cccres0), $('<br>'))
+						.append(document.createTextNode('reshare1=' + entobj.cccres1), $('<br>'))
+						.append(document.createTextNode('reshare2=' + entobj.cccres2), $('<br>'))
+						.append(document.createTextNode('resharex=' + entobj.cccresx));
+					$cell16.append(
+						$('<br>'),
+						$('<a>', {
+							href: 'entitlements.html?label=' + item.rname_enc,
+							'class': 'tooltip' + entobj.cccreshare
+						}).text('(' + entobj.locals + ' of ' + entobj.cccount + ' card' + (entobj.cccount > 1 ? 's' : '') + ')').append($pSpan)
+					);
 				}
-				if (item.protocol.indexOf('gbox') > -1) {
-					// TO DO gbox
-					var $html = $(uid + " > td.statuscol16").toHtmlString();
-					if ($html != undefined) {
-						entitlement = $html.substring($html.indexOf('<br>'), $html.indexOf('</a>'));
-						if (entitlement) entitlement += '</a>';
-					}
+				if (gboxExistingLink) {
+					$cell16.append($('<br>'), gboxExistingLink);
 				}
 				break;
 			}
 
-			$(uid + " > td.statuscol16").empty().html(item.connection.status + entitlement).attr('class', 'statuscol16 statuscol16' + item.connection.status);
+			$cell16.attr('class', 'statuscol16 statuscol16' + item.connection.status);
 		}
 
 		if (newrow) {
@@ -1468,9 +1534,9 @@ function updateStatuspage(data) {
 	});
 
 	//remove non existing elements
-	$("tr.c, tr.m, tr.r, tr.p, tr.h").each(function () {
+	$("tr.c, tr.m, tr.r, tr.p, tr.h, tr.x").each(function () {
 		if (updatedclients.indexOf($(this).attr('id')) == -1) {
-			$(this).fadeOut('slow').remove();
+			$(this).fadeOut('slow', function () { $(this).remove(); });
 		}
 	});
 
@@ -1499,7 +1565,7 @@ function updateStatuspage(data) {
 		}
 	}
 	//update server/monitor-headline
-	if (data.oscam.status.mca != '0' && $("#mcs")) {
+	if (data.oscam.status.mca != '0' && $("#mcs").length) {
 		$("#mcs").text(data.oscam.status.mcs);
 		$("#mca").text(data.oscam.status.mca);
 	}
@@ -1512,10 +1578,10 @@ function updateStatuspage(data) {
 			$("#rca").text(data.oscam.status.rca);
 			$("#rco").text(rcon);
 		} else {
-			$("#rhead").html('Readers <span id="rcc">' + data.oscam.status.rcc + '</span>/' + data.oscam.status.rca + ' (<span id="rco">' + rcon + '</span> of ' + data.oscam.status.rca + ' CARDOK)');
+			$("#rhead").html('Readers <span id="rcc">' + data.oscam.status.rcc + '</span>/<span id="rca">' + data.oscam.status.rca + '</span> (<span id="rco">' + rcon + '</span> of ' + data.oscam.status.rca + ' CARDOK)');
 		}
 	} else if($("#rco").length) {
-		$("#rhead").html('Readers <span id="rcc">' + data.oscam.status.rcc + '</span>/' + data.oscam.status.rca);
+		$("#rhead").html('Readers <span id="rcc">' + data.oscam.status.rcc + '</span>/<span id="rca">' + data.oscam.status.rca + '</span>');
 	} else {
 		$("#rcc").text(data.oscam.status.rcc);
 		$("#rca").text(data.oscam.status.rca);
@@ -1529,10 +1595,10 @@ function updateStatuspage(data) {
 			$("#pca").text(data.oscam.status.pca);
 			$("#pco").text(pcon);
 		} else {
-			$("#phead").html('Proxies <span id="pcc">' + data.oscam.status.pcc + '</span>/' + data.oscam.status.pca + ' (<span id="pco">' + pcon + '</span> of ' + data.oscam.status.pca + ' online)');
+			$("#phead").html('Proxies <span id="pcc">' + data.oscam.status.pcc + '</span>/<span id="pca">' + data.oscam.status.pca + '</span> (<span id="pco">' + pcon + '</span> of ' + data.oscam.status.pca + ' online)');
 		}
 	} else if($("#pco").length) {
-		$("#phead").html('Proxies <span id="pcc">' + data.oscam.status.pcc + '</span>/' + data.oscam.status.pca);
+		$("#phead").html('Proxies <span id="pcc">' + data.oscam.status.pcc + '</span>/<span id="pca">' + data.oscam.status.pca + '</span>');
 	} else {
 		$("#pcc").text(data.oscam.status.pcc);
 		$("#pca").text(data.oscam.status.pca);
@@ -1556,12 +1622,17 @@ function updateStatuspage(data) {
 /*
  *	General fork into page refresh functions
  */
+var heartbeatTimer = null;
+
 function updatePage(data) {
 
 	// show heartbeat
-	if ($("input.pintervall").length && $("input.pintervall").css("background-color") != $("#picolor").css("background-color")) {
-		var orgstyle = $("input.pintervall").css("background-color");
-		$("input.pintervall").css("background-color", $("#picolor").css("background-color"));
+	var $pi = $("input.pintervall");
+	if ($pi.length) {
+		if (typeof $pi.data('orig-bg') === 'undefined') {
+			$pi.data('orig-bg', $pi.css("background-color"));
+		}
+		$pi.css("background-color", $("#picolor").css("background-color"));
 	}
 
 	switch (page) {
@@ -1585,9 +1656,10 @@ function updatePage(data) {
 	}
 
 	// hide heartbeat
-	if ($("input.pintervall").length && $("input.pintervall").css("background-color") == $("#picolor").css("background-color")) {
-		setTimeout(function () {
-			$("input.pintervall").css("background-color", orgstyle);
+	if ($pi.length) {
+		if (heartbeatTimer) clearTimeout(heartbeatTimer);
+		heartbeatTimer = setTimeout(function () {
+			$pi.css("background-color", $pi.data('orig-bg'));
 		}, 300);
 	}
 
@@ -1597,10 +1669,12 @@ function updatePage(data) {
 }
 
 function setPollerr(error) {
-	if (error && !$("#pollerr").length) {
-		$("body").append('<div id="pollerr" style="top:5px;left:5px;background-color:red;color:yellow;">POLLERR</div>');
-	} else {
-		$("#pollerr").fadeOut('slow').remove();
+	if (error) {
+		if (!$("#pollerr").length) {
+			$("body").append('<div id="pollerr" style="position:fixed;top:5px;left:5px;z-index:9999;background-color:red;color:yellow;padding:2px 6px;">POLLERR</div>');
+		}
+	} else if ($("#pollerr").length) {
+		$("#pollerr").fadeOut('slow', function () { $(this).remove(); });
 	}
 }
 
@@ -1610,36 +1684,40 @@ function setPollerr(error) {
 var lockpoll = 0;
 var timer_ID;
 
-function waitForMsg() {
+function waitForMsg(extraParams, onActionSuccess) {
 
 	if (typeof pollrefresh == 'undefined') return;
 
-	if (lockpoll > 0) {
+	var isExplicitAction = (typeof extraParams === 'string' && extraParams.length > 0);
+	if (lockpoll > 0 && !isExplicitAction) {
 		/* assumed that previous poll is not finnished yet we not
 		call new data and just set the next intervall */
 		clearTimeout(timer_ID);
-		timer_ID = setTimeout("waitForMsg()", pollintervall);
+		timer_ID = setTimeout(waitForMsg, pollintervall);
 		return;
 	}
 
 	$.ajax({
 		type: "GET",
-		url: jsonurl + parameters,
+		url: jsonurl + parameters + (isExplicitAction ? extraParams : ''),
 		dataType: "JSON",
 		async: true,
 		cache: false,
 		success: function (data) {
 			setPollerr(0);
-			if ((!pollrefresh || polling ) && page != 'livelog') return;
+			if (typeof onActionSuccess === 'function') {
+				onActionSuccess(data);
+			}
+			if ((!pollrefresh || polling) && page != 'livelog') return;
 			updatePage(data);
 			if (!stoppoll) {
 				clearTimeout(timer_ID);
-				timer_ID = setTimeout("waitForMsg()", pollintervall);
+				timer_ID = setTimeout(waitForMsg, pollintervall);
 			}
 		},
 		error: function (XMLHttpRequest, textStatus, errorThrown) {
 			clearTimeout(timer_ID);
-			timer_ID = setTimeout("waitForMsg()", 15000);
+			timer_ID = setTimeout(waitForMsg, 15000);
 			setPollerr(1);
 		}
 	});
@@ -1707,8 +1785,8 @@ $(document).ready(function () {
 
 		case 'livelog':
 
-			var saved_regex = localStorage.MAX_SEARCH_PATTERN;
-			MAX_SEARCH_PATTERN = parseInt(saved_regex ? saved_regex : MAX_SEARCH_PATTERN);
+			var saved_regex = !nostorage ? localStorage.MAX_SEARCH_PATTERN : null;
+			MAX_SEARCH_PATTERN = parseInt(saved_regex ? saved_regex : MAX_SEARCH_PATTERN, 10) || 10;
 			$('<LI style="display:none;"><span class="colorPicker_def_color"></span><span class="colorPicker_def_fcolor"></span></LI>').insertBefore(".regexdata_save");
 
 			var beep_disabled = ' disabled="disabled" title="Not supported by your browser"';
@@ -1860,7 +1938,7 @@ function decodeVideoguardEMM(text, target, addHideButton) {
 			case AddTextType.type:
 
 				var type = parseInt(ret, 16) & 0xC0;
-				var subEmmCount = ((parseInt(ret, 16) & 0x30) >> 16) + 1;
+				var subEmmCount = ((parseInt(ret, 16) & 0x30) >> 4) + 1;
 
 				if (type == 0x40) {
 					text += ' - <b>unique</b> EMM For Smartcard';
@@ -2137,7 +2215,7 @@ function decodeVideoguardEMM(text, target, addHideButton) {
 			addText(4, '#00A0A0', AddTextType.date);
 		}
 		else {
-			addText(fixedSizeNanos[cardNanoType], '#000', AddTextType.data);
+			addText(fixedSizeNanos[irdNanoType], '#000', AddTextType.data);
 		}
 		return fixedSizeNanos[irdNanoType] + 1;
 	}
@@ -2173,7 +2251,7 @@ function decodeVideoguardEMM(text, target, addHideButton) {
 
 	var filterByte = parseInt(addText(1, '#199a8d', AddTextType.type), 16);
 	var type = filterByte & 0xC0;
-	var subEmmCount = ((filterByte & 0x30) >> 16) + 1;
+	var subEmmCount = ((filterByte & 0x30) >> 4) + 1;
 
 	if(partOfLength != 0) { // partOfLength == 0 for emms by cccam clients, these do not have the serials part
 		for(var i = 0; i < subEmmCount; i++) {
@@ -2342,6 +2420,7 @@ function decodeVideoguardEMM(text, target, addHideButton) {
 			}
 			e("body").append(f);
 			f.hide();
+			n.data("paletteId", h);
 			a.css("background-color", u);
 			a.bind("click", function () {
 				if (n.is(":not(:disabled)")) {
@@ -2512,8 +2591,10 @@ function decodeVideoguardEMM(text, target, addHideButton) {
 					n.children("tbody").append(l);
 					n.find("th.sorting-desc, th.sorting-asc").data("sort-dir", null).removeClass("sorting-desc sorting-asc").addClass("sortable");
 					r.data("sort-dir", o).removeClass("sortable").addClass("sorting-" + o);
-					$('tr').find('td.td-sorting').removeClass('td-sorting');
-					$('tr').find('td:eq(' + i + ')').addClass('td-sorting');
+					n.find('tr').find('td.td-sorting').removeClass('td-sorting');
+					n.find('tbody tr').each(function () {
+						e(this).children('td').eq(i).addClass('td-sorting');
+					});
 					n.trigger("aftertablesort", {
 						column: i,
 						direction: o
@@ -2536,12 +2617,39 @@ function decodeVideoguardEMM(text, target, addHideButton) {
 		}
 		return(c);
 	}
-	var ip2int = function dot2num(dot, s) {
-		if (dot == ""  && s == "asc")  return 4300000000;
-		if (dot == ""  && s == "desc") return 1;
-		var d = dot.split('.');
-			return ((((((+d[0])*256)+(+d[1]))*256)+(+d[2]))*256)+(+d[3]);
-	}
+	var expandIpv6 = function (ip) {
+		var parts = ip.split('::');
+		var head = parts[0] ? parts[0].split(':') : [];
+		var tail = (parts.length > 1 && parts[1]) ? parts[1].split(':') : [];
+		var missing = Math.max(0, 8 - head.length - tail.length);
+		var groups = head.slice();
+		for (var m = 0; m < missing; m++) groups.push('0');
+		groups = groups.concat(tail);
+		var out = '';
+		for (var g = 0; g < 8; g++) {
+			var hex = (groups[g] || '0');
+			while (hex.length < 4) hex = '0' + hex;
+			out += hex.toLowerCase();
+		}
+		return out;
+	};
+	var ipSortKey = function (addr, s) {
+		var str = (addr == null ? '' : String(addr)).trim();
+		if (str === '') return (s == "asc") ? 'z' : '0';
+		if (str.indexOf(':') !== -1) {
+			return '6:' + expandIpv6(str);
+		}
+		var d = str.split('.');
+		if (d.length === 4) {
+			var num = ((((((+d[0]) * 256) + (+d[1])) * 256) + (+d[2])) * 256) + (+d[3]);
+			if (!isNaN(num)) {
+				var hex4 = num.toString(16);
+				while (hex4.length < 8) hex4 = '0' + hex4;
+				return '4:' + hex4;
+			}
+		}
+		return '9:' + str.toLowerCase();
+	};
 	e.fn.stupidtable.default_sort_fns = {
 		"int": function (e, t, s) {
 			return parseInt(convert_locale(e), 10) - parseInt(convert_locale(t), 10)
@@ -2550,9 +2658,11 @@ function decodeVideoguardEMM(text, target, addHideButton) {
 			return parseFloat(convert_locale(e)) - parseFloat(convert_locale(t))
 		},
 		"ip": function (a, b, s) {
-			aIP = ip2int(a, s);
-			bIP = ip2int(b, s);
-			return aIP - bIP;
+			var aIP = ipSortKey(a, s);
+			var bIP = ipSortKey(b, s);
+			if (aIP < bIP) return -1;
+			if (aIP > bIP) return 1;
+			return 0;
 		},
 		"string": function (e, t, s) {
 			if (e == "" && s == "asc") return +1;
@@ -2590,15 +2700,30 @@ var wikiPopupHtml = '<div id="wikiPopup" class="wiki-popup">' +
 	'<div class="wiki-popup-content"></div>' +
 	'</div>';
 
+function wikiStorageGet(key) {
+	try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+function wikiStorageSet(key, val) {
+	try { localStorage.setItem(key, val); } catch (e) {}
+}
+function wikiStorageRemove(key) {
+	try { localStorage.removeItem(key); } catch (e) {}
+}
+function clampWikiLeft(left, popupWidth) {
+	var maxLeft = Math.max(10, $(window).width() - popupWidth - 20);
+	return Math.max(10, Math.min(left, maxLeft));
+}
+
 var wikiDragState = { isDragging: false, startX: 0, startY: 0, startLeft: 0, startTop: 0 };
-var wikiSavedLeft = localStorage.getItem('wikiPopupLeft');
-var wikiSavedWidth = localStorage.getItem('wikiPopupWidth');
-var wikiSavedHeight = localStorage.getItem('wikiPopupHeight');
+var wikiSavedLeft = wikiStorageGet('wikiPopupLeft');
+var wikiSavedWidth = wikiStorageGet('wikiPopupWidth');
+var wikiSavedHeight = wikiStorageGet('wikiPopupHeight');
 var wikiDefaultWidth = 400;
 var wikiLastLinkOffset = 0;
 var wikiUserResized = !!(wikiSavedWidth || wikiSavedHeight);
 var wikiCurrentLink = null;
 var wikiConnectorLine = null;
+var wikiRequestSeq = 0;
 
 /* Draw connector line between link and popup */
 function updateWikiConnector() {
@@ -2683,29 +2808,24 @@ $(function() {
 	});
 
 	$('.wiki-popup-reset').click(function() {
-		localStorage.removeItem('wikiPopupLeft');
-		localStorage.removeItem('wikiPopupWidth');
-		localStorage.removeItem('wikiPopupHeight');
+		wikiStorageRemove('wikiPopupLeft');
+		wikiStorageRemove('wikiPopupWidth');
+		wikiStorageRemove('wikiPopupHeight');
 		wikiSavedLeft = null;
 		wikiSavedWidth = null;
 		wikiSavedHeight = null;
 		wikiUserResized = false;
 		var $popup = $('#wikiPopup');
+		var effWidth = Math.min(wikiDefaultWidth, Math.max(200, $(window).width() - 20));
 		/* Recalculate position based on current link */
 		if (wikiCurrentLink) {
 			var offset = wikiCurrentLink.offset();
 			wikiLastLinkOffset = offset.left + wikiCurrentLink.outerWidth();
-			var defaultLeft = wikiLastLinkOffset + 10;
-			if (defaultLeft + 420 > $(window).width()) {
-				defaultLeft = $(window).width() - 420;
-			}
-			$popup.css({ width: wikiDefaultWidth, height: 'auto', left: defaultLeft, top: offset.top - 10 });
+			var defaultLeft = clampWikiLeft(wikiLastLinkOffset + 10, effWidth);
+			$popup.css({ width: effWidth, height: 'auto', left: defaultLeft, top: offset.top - 10 });
 		} else {
-			var defaultLeft = wikiLastLinkOffset + 10;
-			if (defaultLeft + 420 > $(window).width()) {
-				defaultLeft = $(window).width() - 420;
-			}
-			$popup.css({ width: wikiDefaultWidth, height: 'auto', left: defaultLeft });
+			var defaultLeft = clampWikiLeft(wikiLastLinkOffset + 10, effWidth);
+			$popup.css({ width: effWidth, height: 'auto', left: defaultLeft });
 		}
 		setTimeout(updateWikiConnector, 50);
 	});
@@ -2797,7 +2917,7 @@ $(function() {
 		var touch = e.originalEvent.touches[0];
 		var newLeft = wikiDragState.startLeft + (touch.pageX - wikiDragState.startX);
 		var newTop = wikiDragState.startTop + (touch.pageY - wikiDragState.startY);
-		newLeft = Math.max(0, Math.min(newLeft, $(window).width() - 420));
+		newLeft = clampWikiLeft(newLeft, $('#wikiPopup').outerWidth() || wikiDefaultWidth);
 		newTop = Math.max(0, newTop);
 		$('#wikiPopup').css({ left: newLeft, top: newTop });
 		updateWikiConnector();
@@ -2808,7 +2928,7 @@ $(function() {
 		if (wikiDragState.isDragging) {
 			wikiDragState.isDragging = false;
 			wikiSavedLeft = $('#wikiPopup').css('left');
-			localStorage.setItem('wikiPopupLeft', wikiSavedLeft);
+			wikiStorageSet('wikiPopupLeft', wikiSavedLeft);
 		}
 	});
 
@@ -2816,7 +2936,7 @@ $(function() {
 		if (!wikiDragState.isDragging) return;
 		var newLeft = wikiDragState.startLeft + (e.pageX - wikiDragState.startX);
 		var newTop = wikiDragState.startTop + (e.pageY - wikiDragState.startY);
-		newLeft = Math.max(0, Math.min(newLeft, $(window).width() - 420));
+		newLeft = clampWikiLeft(newLeft, $('#wikiPopup').outerWidth() || wikiDefaultWidth);
 		newTop = Math.max(0, newTop);
 		$('#wikiPopup').css({ left: newLeft, top: newTop });
 		updateWikiConnector();
@@ -2826,7 +2946,7 @@ $(function() {
 		if (wikiDragState.isDragging) {
 			wikiDragState.isDragging = false;
 			wikiSavedLeft = $('#wikiPopup').css('left');
-			localStorage.setItem('wikiPopupLeft', wikiSavedLeft);
+			wikiStorageSet('wikiPopupLeft', wikiSavedLeft);
 		}
 	});
 
@@ -2840,14 +2960,18 @@ $(function() {
 			wikiUserResized = true;
 			wikiSavedWidth = w;
 			wikiSavedHeight = h;
-			localStorage.setItem('wikiPopupWidth', wikiSavedWidth);
-			localStorage.setItem('wikiPopupHeight', wikiSavedHeight);
+			wikiStorageSet('wikiPopupWidth', wikiSavedWidth);
+			wikiStorageSet('wikiPopupHeight', wikiSavedHeight);
 		}
 		wikiLastWidth = w;
 		wikiLastHeight = h;
 	});
 
 	$('form table a').off('click').click(function(e) {
+		/* Do not hijack real navigation/action links inside form tables */
+		if ($(this).attr('href') || $(this).attr('name')) {
+			return;
+		}
 		e.preventDefault();
 		e.stopPropagation();
 
@@ -2909,21 +3033,17 @@ $(function() {
 
 		var offset = $link.offset();
 		wikiLastLinkOffset = offset.left + $link.outerWidth();
-		var leftPos;
-		if (wikiSavedLeft) {
-			leftPos = parseInt(wikiSavedLeft);
-		} else {
-			leftPos = offset.left + $link.outerWidth() + 10;
-			if (leftPos + 420 > $(window).width()) {
-				leftPos = $(window).width() - 420;
-			}
-		}
+		var targetWidth = wikiUserResized && wikiSavedWidth ? parseInt(wikiSavedWidth, 10) : wikiDefaultWidth;
+		var maxPopupWidth = Math.max(200, $(window).width() - 20);
+		if (targetWidth > maxPopupWidth) targetWidth = maxPopupWidth;
+		var leftPos = wikiSavedLeft ? parseInt(wikiSavedLeft, 10) : (offset.left + $link.outerWidth() + 10);
+		leftPos = clampWikiLeft(leftPos, targetWidth);
 		$popup.css({
 			top: offset.top - 10,
 			left: leftPos,
-			width: wikiUserResized && wikiSavedWidth ? parseInt(wikiSavedWidth) : wikiDefaultWidth,
-			height: wikiUserResized && wikiSavedHeight ? parseInt(wikiSavedHeight) : 'auto',
-			'max-width': $(window).width() - 20,
+			width: targetWidth,
+			height: wikiUserResized && wikiSavedHeight ? parseInt(wikiSavedHeight, 10) : 'auto',
+			'max-width': maxPopupWidth,
 			'max-height': $(window).height() - 20
 		}).fadeIn(200);
 
@@ -2936,12 +3056,14 @@ $(function() {
 			wikiLastHeight = $popup.height();
 		}, 250);
 
+		var reqSeq = ++wikiRequestSeq;
 		$.ajax({
 			url: 'wiki.json',
 			type: 'GET',
 			data: { config: oscamconf, section: section, param: inputName },
 			dataType: 'json',
 			success: function(data) {
+				if (reqSeq !== wikiRequestSeq) return;
 				if (data && data.text) {
 					var html = formatWikiText(data.text);
 					$('.wiki-popup-content').html(html);
@@ -2959,6 +3081,7 @@ $(function() {
 				}
 			},
 			error: function() {
+				if (reqSeq !== wikiRequestSeq) return;
 				var wikiUrl = 'https://git.streamboard.info/common/oscam/-/wikis/pages/configuration/oscam.' +
 					encodeURIComponent(oscamconf) + '#' + encodeURIComponent(externalParam);
 				var $err = $('<div>', { 'class': 'wiki-error' })
@@ -2981,14 +3104,23 @@ function formatWikiText(text) {
 	text = text.replace(/\\n/g, '\n');
 
 	text = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-	text = text.replace(/```(\w*)\n([\s\S]*?)```/g, '<pre class="wiki-code">$2</pre>');
-	text = text.replace(/```([\s\S]*?)```/g, '<pre class="wiki-code">$1</pre>');
+
+	/* Protect fenced code blocks so inner newlines stay literal inside <pre> */
+	var codeBlocks = [];
+	text = text.replace(/```(?:\w*\n)?([\s\S]*?)```/g, function (_, code) {
+		var idx = codeBlocks.length;
+		codeBlocks.push('<pre class="wiki-code">' + code + '</pre>');
+		return '\x00WIKICODE' + idx + '\x00';
+	});
+
 	text = text.replace(/`([^`]+)`/g, '<code>$1</code>');
 	text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
 	text = text.replace(/^### (.+)$/gm, '<h4>$1</h4>');
 	text = text.replace(/^## (.+)$/gm, '<h3>$1</h3>');
 	text = text.replace(/\n/g, '<br>');
-	text = text.replace(/<\/pre><br>/g, '</pre>');
+	text = text.replace(/\x00WIKICODE(\d+)\x00(?:<br>)?/g, function (_, idx) {
+		return codeBlocks[parseInt(idx, 10)];
+	});
 
 	return '<div class="wiki-text">' + text + '</div>';
 }
@@ -3060,6 +3192,11 @@ $(document).ready(function() {
 
 							if ($input.length) {
 								paramName = $input.attr('name');
+							}
+
+							var dataParam = $a.data('p');
+							if (dataParam) {
+								paramName = String(dataParam).replace(/_\d+$/, '');
 							}
 
 							if (!paramName) return;
