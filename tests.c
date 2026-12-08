@@ -1831,21 +1831,25 @@ static int run_webif_safety_tests(void)
 				printf(" FAIL: webif_check_csrf_origin rejected valid non-cross-site request\n");
 				failures++;
 			}
-			/* Matching Origin + Host (including case, IPv6, and default ports) */
+			/* Matching Origin + Host (including case, IPv6, and default ports), plus Origin: null with Sec-Fetch-Site: same-origin */
 			if(!webif_check_csrf_origin("oscam.local:8888", "http://OSCAM.LOCAL:8888", "same-origin")
 				|| !webif_check_csrf_origin("oscam.local:80", "http://oscam.local", "same-origin")
 				|| !webif_check_csrf_origin("oscam.local", "http://oscam.local:80", "same-origin")
 				|| !webif_check_csrf_origin("oscam.local:443", "https://oscam.local", "same-origin")
 				|| !webif_check_csrf_origin("[::1]:8888", "https://[::1]:8888", "same-origin")
-				|| !webif_check_csrf_origin("[::1]", "https://[::1]:443", "same-origin"))
+				|| !webif_check_csrf_origin("[::1]", "https://[::1]:443", "same-origin")
+				|| !webif_check_csrf_origin("oscam.local:8888", "null", "same-origin"))
 			{
 				printf(" FAIL: webif_check_csrf_origin rejected matching Origin/Host\n");
 				failures++;
 			}
-			/* Cross-site Sec-Fetch-Site, null Origin, or mismatched Origin must be blocked */
+			/* Cross-site Sec-Fetch-Site, null Origin without same-origin, or mismatched Origin must be blocked */
 			if(webif_check_csrf_origin("oscam.local:8888", "http://oscam.local:8888", "cross-site")
 				|| webif_check_csrf_origin("oscam.local:8888", NULL, "cross-site")
-				|| webif_check_csrf_origin("oscam.local:8888", "null", "same-origin")
+				|| webif_check_csrf_origin("oscam.local:8888", "null", NULL)
+				|| webif_check_csrf_origin("oscam.local:8888", "null", "none")
+				|| webif_check_csrf_origin("oscam.local:8888", "null", "same-site")
+				|| webif_check_csrf_origin("oscam.local:8888", "null", "cross-site")
 				|| webif_check_csrf_origin("oscam.local:8888", "http://evil.example:8888", "same-origin")
 				|| webif_check_csrf_origin("oscam.local:8888", "http://oscam.local:9999", "same-origin")
 				|| webif_check_csrf_origin("oscam.local:80", "https://oscam.local", "same-origin")
