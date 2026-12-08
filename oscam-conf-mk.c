@@ -999,7 +999,7 @@ char *mk_t_emmbylen(struct s_reader *rdr)
 	}
 
 	// the trailing zero is already included: it's the first ","
-	if(!cs_malloc(&value, needed))
+	if(!needed || !cs_malloc(&value, needed))
 		{ return ""; }
 
 	pos = value;
@@ -1040,10 +1040,15 @@ char *mk_t_allowedprotocols(struct s_auth *account)
 	{
 		if((account->allowedprotocols & tmp) == tmp)
 		{
-			pos += snprintf(value + pos, needed, "%s%s", dot, tag[i]);
+			pos += snprintf(value + pos, needed - pos, "%s%s", dot, tag[i]);
 			dot = ",";
 		}
 		tmp = tmp << 1;
+	}
+	if(!value[0])
+	{
+		NULLFREE(value);
+		return "";
 	}
 	return value;
 }
@@ -1055,74 +1060,76 @@ char *mk_t_allowedprotocols(struct s_auth *account)
 
 char *mk_t_allowedtimeframe(struct s_auth *account)
 {
+	if(!account || !account->allowedtimeframe_set)
+		{ return ""; }
+
 	char *result;
 	if(!cs_malloc(&result, MAXALLOWEDTF))
 		{ return ""; }
 
-	if(account->allowedtimeframe_set)
+	char mytime[8];
+	uint8_t day;
+	uint8_t value_in_day = 0;
+	uint8_t intime = 0;
+	uint8_t minutes = 0;
+	uint8_t hours;
+	char septime[2] = {'\0'};
+	char sepday[2] = {'\0'};
+
+	for(day = 0; day < SIZE_SHORTDAY; day++)
 	{
-		char mytime[8];
-		uint8_t day;
-		uint8_t value_in_day = 0;
-		uint8_t intime = 0;
-		uint8_t minutes =0;
-		uint8_t hours;
-		char septime[2] = {'\0'};
-		char sepday[2] = {'\0'};
-
-		for(day = 0; day < SIZE_SHORTDAY; day++)
+		for(hours = 0; hours < 24; hours++)
 		{
-			for(hours = 0; hours < 24; hours++)
+			for(minutes = 0; minutes < 60; minutes++)
 			{
-				for(minutes = 0; minutes < 60; minutes++)
+				if(CHECK_BIT(account->allowedtimeframe[day][hours][minutes / 30], (minutes % 30)))
 				{
-					if(CHECK_BIT(account->allowedtimeframe[day][hours][minutes / 30], (minutes % 30)))
+					if(value_in_day == 0)
 					{
-						if(value_in_day == 0)
-						{
-							cs_strncat(result, &sepday[0], MAXALLOWEDTF);
-							cs_strncat(result, (char *)shortDay[day], MAXALLOWEDTF);
-							cs_strncat(result, "@", MAXALLOWEDTF);
-							value_in_day = 1;
-							intime = 0;
-							sepday[0] = ';';
-							septime[0] = '\0';
-						}
-
-						if(!intime)
-						{
-							cs_strncat(result, &septime[0], MAXALLOWEDTF);
-							snprintf(mytime, sizeof(mytime), "%02d:%02d", hours, minutes);
-							cs_strncat(result, mytime, MAXALLOWEDTF);
-							cs_strncat(result, "-", MAXALLOWEDTF);
-							septime[0] = ',';
-							intime = 1;
-						}
-
-						// Special case 23H59 is enabled we close the day at 24H00
-						if(((hours * 60) + minutes) == 1439)
-						{
-							cs_strncat(result, "24:00", MAXALLOWEDTF);
-							intime = 0;
-							septime[0] = '\0';
-							value_in_day = 0;
-						}
+						cs_strncat(result, &sepday[0], MAXALLOWEDTF);
+						cs_strncat(result, (char *)shortDay[day], MAXALLOWEDTF);
+						cs_strncat(result, "@", MAXALLOWEDTF);
+						value_in_day = 1;
+						intime = 0;
+						sepday[0] = ';';
+						septime[0] = '\0';
 					}
-					else if(intime)
+
+					if(!intime)
 					{
+						cs_strncat(result, &septime[0], MAXALLOWEDTF);
 						snprintf(mytime, sizeof(mytime), "%02d:%02d", hours, minutes);
 						cs_strncat(result, mytime, MAXALLOWEDTF);
+						cs_strncat(result, "-", MAXALLOWEDTF);
 						septime[0] = ',';
+						intime = 1;
+					}
+
+					// Special case 23H59 is enabled we close the day at 24H00
+					if(((hours * 60) + minutes) == 1439)
+					{
+						cs_strncat(result, "24:00", MAXALLOWEDTF);
 						intime = 0;
+						septime[0] = '\0';
+						value_in_day = 0;
 					}
 				}
+				else if(intime)
+				{
+					snprintf(mytime, sizeof(mytime), "%02d:%02d", hours, minutes);
+					cs_strncat(result, mytime, MAXALLOWEDTF);
+					septime[0] = ',';
+					intime = 0;
+				}
 			}
-			value_in_day = 0;
 		}
+		value_in_day = 0;
 	}
-	else
+
+	if(!result[0])
 	{
-		result = "";
+		NULLFREE(result);
+		return "";
 	}
 	return result;
 }
