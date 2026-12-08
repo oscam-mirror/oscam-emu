@@ -2624,7 +2624,6 @@ static char *send_oscam_reader(struct templatevars *vars, struct uriparams *para
 static char *send_oscam_reader_config(struct templatevars *vars, struct uriparams *params)
 {
 	int32_t i;
-	int32_t apicall = 0;
 	char *reader_ = getParam(params, "label");
 	char *value;
 
@@ -2632,7 +2631,7 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 
 	tpl_add_group_limit_vars(vars);
 
-	if(!apicall) { setActiveMenu(vars, MNU_READERS); }
+	setActiveMenu(vars, MNU_READERS);
 
 	if(strcmp(getParam(params, "action"), "Add") == 0)
 	{
@@ -2742,14 +2741,7 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 	tpl_addVar(vars, TPLADD, "DESCRIPTION", xml_encode(vars, rdr->description));
 
 	// enabled
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "ENABLED", (rdr->enable == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "ENABLEDVALUE", (rdr->enable == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "ENABLED", (rdr->enable == 1) ? "checked" : "");
 
 	tpl_addVar(vars, TPLADD, "PASSWORD", xml_encode(vars, rdr->r_pwd));
 	tpl_addVar(vars, TPLADD, "USERNAME", xml_encode(vars, rdr->r_usr));
@@ -2775,59 +2767,24 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 	tpl_addVar(vars, TPLADD, "RDRKEEPALIVE", (rdr->keepalive == 1) ? "checked" : "");
 
 	// Connect on init (newcamd)
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "CONNECTONINITCHECKED", (rdr->ncd_connect_on_init == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "CONNECTONINITCHECKED", (rdr->ncd_connect_on_init == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "CONNECTONINITCHECKED", (rdr->ncd_connect_on_init == 1) ? "checked" : "");
 
 	// Reset Cycle
 	tpl_printf(vars, TPLADD, "RESETCYCLE", "%d", rdr->resetcycle);
 
 	// Disable Serverfilter
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "DISABLESERVERFILTERCHECKED", (rdr->ncd_disable_server_filt == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "DISABLESERVERFILTERVALUE", (rdr->ncd_disable_server_filt == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "DISABLESERVERFILTERCHECKED", (rdr->ncd_disable_server_filt == 1) ? "checked" : "");
 
 #ifdef MODULE_GHTTP
 	// Use SSL
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "USESSLCHECKED", (rdr->ghttp_use_ssl == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "USESSLVALUE", (rdr->ghttp_use_ssl == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "USESSLCHECKED", (rdr->ghttp_use_ssl == 1) ? "checked" : "");
 #endif
 
 	// IPv4 force
-	if (!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "IPV4FORCE", (rdr->ipv4force == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "IPV4FORCE", (rdr->ipv4force == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "IPV4FORCE", (rdr->ipv4force == 1) ? "checked" : "");
 
 	// Fallback
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "FALLBACKCHECKED", (rdr->fallback == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "FALLBACKVALUE", (rdr->fallback == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "FALLBACKCHECKED", (rdr->fallback == 1) ? "checked" : "");
 
 	// Fallback per caid
 	value = mk_t_ftab(&rdr->fallback_percaid);
@@ -2845,15 +2802,8 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 
 #ifdef CS_CACHEEX
 	// Cacheex
-	if(!apicall)
-	{
-		tpl_printf(vars, TPLADD, "TMP", "CACHEEXSELECTED%d", rdr->cacheex.mode);
-		tpl_addVar(vars, TPLADD, tpl_getVar(vars, "TMP"), "selected");
-	}
-	else
-	{
-		tpl_printf(vars, TPLADD, "CACHEEX", "%d", rdr->cacheex.mode);
-	}
+	tpl_printf(vars, TPLADD, "TMP", "CACHEEXSELECTED%d", rdr->cacheex.mode);
+	tpl_addVar(vars, TPLADD, tpl_getVar(vars, "TMP"), "selected");
 	tpl_printf(vars, TPLADD, "CACHEEX_MAXHOP", "%d", rdr->cacheex.maxhop);
 #ifdef CS_CACHEEX_AIO
 	tpl_printf(vars, TPLADD, "CACHEEX_MAXHOP_LG", "%d", rdr->cacheex.maxhop_lg);
@@ -2907,68 +2857,25 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 
 #ifdef READER_VIDEOGUARD
 	// Filt 07
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "FIX07CHECKED", (rdr->fix_07 == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "FIX07VALUE", (rdr->fix_07 == 1) ? "1" : "0");
-	}
-
+	tpl_addVar(vars, TPLADD, "FIX07CHECKED", (rdr->fix_07 == 1) ? "checked" : "");
 
 	// Fix 9993
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "FIX9993CHECKED", (rdr->fix_9993 == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "FIX9993VALUE", (rdr->fix_9993 == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "FIX9993CHECKED", (rdr->fix_9993 == 1) ? "checked" : "");
 #endif
 
 	// Drop CWs with wrong checksum:
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "DROPBADCWSCHECKED", (rdr->dropbadcws == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "DROPBADCWSVALUE", (rdr->dropbadcws == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "DROPBADCWSCHECKED", (rdr->dropbadcws == 1) ? "checked" : "");
 
 	// Disable CWs checksum test:
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "DISABLECRCCWSCHECKED", (rdr->disablecrccws == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "DISABLECRCCWSVALUE", (rdr->disablecrccws == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "DISABLECRCCWSCHECKED", (rdr->disablecrccws == 1) ? "checked" : "");
 
 #ifdef WITH_CARDREADER
 	// Set reader to use GPIO
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "USE_GPIOCHECKED", rdr->use_gpio ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "USE_GPIOVALUE", rdr->use_gpio ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "USE_GPIOCHECKED", rdr->use_gpio ? "checked" : "");
 #endif
 
 	// AUdisabled
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "AUDISABLED", (rdr->audisabled == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "AUDISABLEDVALUE", (rdr->audisabled == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "AUDISABLED", (rdr->audisabled == 1) ? "checked" : "");
 
 	// AUprovid
 	if(rdr->auprovid)
@@ -2979,26 +2886,12 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 
 #ifdef READER_IRDETO
 	// Force Irdeto
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "FORCEIRDETOCHECKED", (rdr->force_irdeto == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "FORCEIRDETOVALUE", (rdr->force_irdeto == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "FORCEIRDETOCHECKED", (rdr->force_irdeto == 1) ? "checked" : "");
 #endif
 
 #ifdef READER_CRYPTOWORKS
 	// needsglobalfirst
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "NEEDSGLOBALFIRST", (rdr->needsglobalfirst == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "NEEDSGLOBALFIRST", (rdr->needsglobalfirst == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "NEEDSGLOBALFIRST", (rdr->needsglobalfirst == 1) ? "checked" : "");
 #endif
 #ifdef WITH_CARDREADER
 	// RSA Key
@@ -3193,53 +3086,19 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 
 #ifdef WITH_CARDREADER
 	// Deprecated
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "DEPRECATEDCHECKED", (rdr->deprecated == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "DEPRECATEDVALUE", (rdr->deprecated == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "DEPRECATEDCHECKED", (rdr->deprecated == 1) ? "checked" : "");
 
 	// Smargopatch
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "SMARGOPATCHCHECKED", (rdr->smargopatch == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "SMARGOPATCHVALUE", (rdr->smargopatch == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "SMARGOPATCHCHECKED", (rdr->smargopatch == 1) ? "checked" : "");
 
 	// Autospeed
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "AUTOSPEEDCHECKED", (rdr->autospeed == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "AUTOSPEEDVALUE", (rdr->autospeed == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "AUTOSPEEDCHECKED", (rdr->autospeed == 1) ? "checked" : "");
+
 	// sc8in1 dtrrts patch
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "SC8IN1DTRRTSPATCHCHECKED", (rdr->sc8in1_dtrrts_patch == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "SC8IN1DTRRTSPATCHVALUE", (rdr->sc8in1_dtrrts_patch == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "SC8IN1DTRRTSPATCHCHECKED", (rdr->sc8in1_dtrrts_patch == 1) ? "checked" : "");
 
 #ifdef READER_VIACCESS
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "READOLDCLASSES", (rdr->read_old_classes == 1) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "READOLDCLASSES", (rdr->read_old_classes == 1) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "READOLDCLASSES", (rdr->read_old_classes == 1) ? "checked" : "");
 #endif
 
 	// Detect
@@ -3254,14 +3113,7 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 	{
 		tpl_printf(vars, TPLADD, "RATELIMITECM", "%d", rdr->ratelimitecm);
 		// ECMUNIQUE
-		if(!apicall)
-		{
-			tpl_addVar(vars, TPLADD, "ECMUNIQUECHECKED", (rdr->ecmunique == 1) ? "checked" : "");
-		}
-		else
-		{
-			tpl_addVar(vars, TPLADD, "ECMUNIQUE", (rdr->ecmunique == 1) ? "1" : "0");
-		}
+		tpl_addVar(vars, TPLADD, "ECMUNIQUECHECKED", (rdr->ecmunique == 1) ? "checked" : "");
 		tpl_printf(vars, TPLADD, "RATELIMITTIME", "%d", rdr->ratelimittime);
 		tpl_printf(vars, TPLADD, "SRVIDHOLDTIME", "%d", rdr->srvidholdtime);
 	}
@@ -3283,14 +3135,7 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 #endif
 
 	// Device
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "DEVICE", xml_encode(vars, rdr->device));
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "DEVICE", rdr->device);
-	}
+	tpl_addVar(vars, TPLADD, "DEVICE", xml_encode(vars, rdr->device));
 
 	if(rdr->r_port)
 		{ tpl_printf(vars, TPLAPPEND, "DEVICE", ",%d", rdr->r_port); }
@@ -3313,7 +3158,6 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 #endif
 
 	//services
-	if(!apicall)
 	{
 		struct s_sidtab *sidtab = cfg.sidtab;
 		//build matrix
@@ -3336,13 +3180,6 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 		if(i){
 			tpl_addVar(vars, TPLADD, "READERCONFIGSIDINS", tpl_getTpl(vars, "READERCONFIGSID"));
 		}
-	}
-	else
-	{
-		value = mk_t_service(&rdr->sidtabs);
-		if(cs_strlen(value) > 0)
-			{ tpl_addVar(vars, TPLADD, "SERVICES", value); }
-		free_mk_t(value);
 	}
 
 	// CAID
@@ -3390,37 +3227,17 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 	tpl_addVar(vars, TPLADD, "BLOCKNANO", value);
 	free_mk_t(value);
 
-	// Blocke EMM
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "BLOCKEMMUNKNOWNCHK", (rdr->blockemm & EMM_UNKNOWN) ? "checked" : "");
-		tpl_addVar(vars, TPLADD, "BLOCKEMMUNIQCHK", (rdr->blockemm & EMM_UNIQUE) ? "checked" : "");
-		tpl_addVar(vars, TPLADD, "BLOCKEMMSHAREDCHK", (rdr->blockemm & EMM_SHARED) ? "checked" : "");
-		tpl_addVar(vars, TPLADD, "BLOCKEMMGLOBALCHK", (rdr->blockemm & EMM_GLOBAL) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "BLOCKEMMUNKNOWNVALUE", (rdr->blockemm & EMM_UNKNOWN) ? "1" : "0");
-		tpl_addVar(vars, TPLADD, "BLOCKEMMUNIQVALUE", (rdr->blockemm & EMM_UNIQUE) ? "1" : "0");
-		tpl_addVar(vars, TPLADD, "BLOCKEMMSHAREDVALUE", (rdr->blockemm & EMM_SHARED) ? "1" : "0");
-		tpl_addVar(vars, TPLADD, "BLOCKEMMGLOBALVALUE", (rdr->blockemm & EMM_GLOBAL) ? "1" : "0");
-	}
+	// Block EMM
+	tpl_addVar(vars, TPLADD, "BLOCKEMMUNKNOWNCHK", (rdr->blockemm & EMM_UNKNOWN) ? "checked" : "");
+	tpl_addVar(vars, TPLADD, "BLOCKEMMUNIQCHK", (rdr->blockemm & EMM_UNIQUE) ? "checked" : "");
+	tpl_addVar(vars, TPLADD, "BLOCKEMMSHAREDCHK", (rdr->blockemm & EMM_SHARED) ? "checked" : "");
+	tpl_addVar(vars, TPLADD, "BLOCKEMMGLOBALCHK", (rdr->blockemm & EMM_GLOBAL) ? "checked" : "");
 
 	// Save EMM
-	if(!apicall)
-	{
-		tpl_addVar(vars, TPLADD, "SAVEEMMUNKNOWNCHK", (rdr->saveemm & EMM_UNKNOWN) ? "checked" : "");
-		tpl_addVar(vars, TPLADD, "SAVEEMMUNIQCHK", (rdr->saveemm & EMM_UNIQUE) ? "checked" : "");
-		tpl_addVar(vars, TPLADD, "SAVEEMMSHAREDCHK", (rdr->saveemm & EMM_SHARED) ? "checked" : "");
-		tpl_addVar(vars, TPLADD, "SAVEEMMGLOBALCHK", (rdr->saveemm & EMM_GLOBAL) ? "checked" : "");
-	}
-	else
-	{
-		tpl_addVar(vars, TPLADD, "SAVEEMMUNKNOWNVALUE", (rdr->saveemm & EMM_UNKNOWN) ? "1" : "0");
-		tpl_addVar(vars, TPLADD, "SAVEEMMUNIQVALUE", (rdr->saveemm & EMM_UNIQUE) ? "1" : "0");
-		tpl_addVar(vars, TPLADD, "SAVEEMMSHAREDVALUE", (rdr->saveemm & EMM_SHARED) ? "1" : "0");
-		tpl_addVar(vars, TPLADD, "SAVEEMMGLOBALVALUE", (rdr->saveemm & EMM_GLOBAL) ? "1" : "0");
-	}
+	tpl_addVar(vars, TPLADD, "SAVEEMMUNKNOWNCHK", (rdr->saveemm & EMM_UNKNOWN) ? "checked" : "");
+	tpl_addVar(vars, TPLADD, "SAVEEMMUNIQCHK", (rdr->saveemm & EMM_UNIQUE) ? "checked" : "");
+	tpl_addVar(vars, TPLADD, "SAVEEMMSHAREDCHK", (rdr->saveemm & EMM_SHARED) ? "checked" : "");
+	tpl_addVar(vars, TPLADD, "SAVEEMMGLOBALCHK", (rdr->saveemm & EMM_GLOBAL) ? "checked" : "");
 
 	value = mk_t_emmbylen(rdr);
 	if(cs_strlen(value) > 0)
@@ -4471,6 +4288,30 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 
 }
 
+#if defined(CS_CACHEEX_AIO) && defined(CS_CACHEEX) && (defined(MODULE_CCCAM) || defined(MODULE_CAMD35) || defined(MODULE_CAMD35_TCP))
+/* Returns 0 if not CacheEX-AIO, 1 if < 9.2.3, 2 if explicit aio_version is present. */
+static int8_t webif_get_cacheex_aio_ver(struct s_client *cl, bool require_checked, char *ver_out, size_t ver_size)
+{
+	const CECSP *cx = NULL;
+	ver_out[0] = '\0';
+	if(!cl || (require_checked && !cl->cacheex_aio_checked))
+		{ return 0; }
+	if(cl->reader && cl->reader->cacheex.feature_bitfield)
+		{ cx = &cl->reader->cacheex; }
+	else if(cl->account && cl->account->cacheex.feature_bitfield)
+		{ cx = &cl->account->cacheex; }
+	if(!cx)
+		{ return 0; }
+	if(cx->feature_bitfield & 32)
+	{
+		snprintf(ver_out, ver_size, "%s", cx->aio_version);
+		return 2;
+	}
+	snprintf(ver_out, ver_size, "< 9.2.3");
+	return 1;
+}
+#endif
+
 static void webif_add_client_proto(struct templatevars *vars, struct s_client *cl, const char *proto, int8_t apicall)
 {
 	tpl_addVar(vars, TPLADDONCE, "CLIENTPROTO", "");
@@ -4495,28 +4336,29 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 #ifdef MODULE_NEWCAMD
 	if(streq(proto, "newcamd") && cl->typ == 'c')
 	{
-		tpl_printf(vars, TPLADD, "CLIENTPROTO", "%s (%s)", proto, newcamd_get_client_name(cl->ncd_client_id));
-		tpl_printf(vars, TPLADD, "CLIENTPROTOSORT", "%s (%s)", proto, newcamd_get_client_name(cl->ncd_client_id));
-		if(cfg.http_showpicons )
+		const char *ncd_name = newcamd_get_client_name(cl->ncd_client_id);
+		tpl_printf(vars, TPLADD, "CLIENTPROTO", "%s (%s)", proto, ncd_name);
+		tpl_printf(vars, TPLADD, "CLIENTPROTOSORT", "%s (%s)", proto, ncd_name);
+		if(cfg.http_showpicons)
 		{
 			char picon_name[32];
-			snprintf(picon_name, sizeof(picon_name) / sizeof(char) - 1, "%s_%s", (char *)proto, newcamd_get_client_name(cl->ncd_client_id));
+			snprintf(picon_name, sizeof(picon_name), "%s_%s", proto, ncd_name);
 			if(picon_exists(picon_name))
 			{
-				if (!apicall)
+				if(!apicall)
 				{
 					tpl_addVar(vars, TPLADD, "NCMDA", (char *)proto);
-					tpl_addVar(vars, TPLADD, "NCMDB", (char *)newcamd_get_client_name(cl->ncd_client_id));
+					tpl_addVar(vars, TPLADD, "NCMDB", (char *)ncd_name);
 					tpl_addVar(vars, TPLADD, "CLIENTPROTO", tpl_getTpl(vars, "PROTONEWCAMDPIC"));
 				}
 				else
 				{
-					tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s_%s",(char *)proto, (char *)newcamd_get_client_name(cl->ncd_client_id));
+					tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s_%s", proto, ncd_name);
 				}
 			}
 			else
 			{
-				tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s_%s.tpl", proto, newcamd_get_client_name(cl->ncd_client_id));
+				tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s_%s.tpl", proto, ncd_name);
 			}
 		}
 		return;
@@ -4530,290 +4372,153 @@ static void webif_add_client_proto(struct templatevars *vars, struct s_client *c
 		{
 			const char *enc_ver = webif_encode_value(vars, cc->remote_version, apicall);
 			const char *enc_bld = webif_encode_value(vars, cc->remote_build, apicall);
+			const char *enc_oscam = cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : "";
+			bool is_multics = cccam_client_multics_mode(cl);
+#if defined(CS_CACHEEX_AIO) && defined(CS_CACHEEX)
+			char aiover[32];
+			int8_t aio_state = webif_get_cacheex_aio_ver(cl, false, aiover, sizeof(aiover));
+#endif
 			tpl_printf(vars, TPLADD, "CLIENTPROTO", "%s (%s-%s)", proto, enc_ver, enc_bld);
 			tpl_printf(vars, TPLADD, "CLIENTPROTOSORT", "%s (%s-%s)", proto, enc_ver, enc_bld);
-			if(cccam_client_multics_mode(cl))
+			if(is_multics)
 			{
 				tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "Multics, revision r%d", cc->multics_version[0] | (cc->multics_version[1] << 8));
 			}
+#if defined(CS_CACHEEX_AIO) && defined(CS_CACHEEX)
+			else if(aio_state)
+			{
+				tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio %s]",
+					enc_oscam, webif_encode_value(vars, aiover, apicall));
+			}
+#endif
 			else
 			{
-#endif
-#ifdef CS_CACHEEX_AIO
-#if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
-				if(cl->reader && cl->reader->cacheex.feature_bitfield)
-				{
-					if(cl->reader->cacheex.feature_bitfield & 32)
-					{
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio %s]",
-							(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""),
-							webif_encode_value(vars, cl->reader->cacheex.aio_version, apicall));
-					}
-					else if(cl->reader->cacheex.feature_bitfield)
-					{
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio < 9.2.3]",
-							(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""));
-					}
-				}
-				else if(cl->account && cl->account->cacheex.feature_bitfield)
-				{
-					if(cl->account->cacheex.feature_bitfield & 32)
-					{
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio %s]",
-							(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""),
-							webif_encode_value(vars, cl->account->cacheex.aio_version, apicall));
-					}
-					else if(cl->account->cacheex.feature_bitfield)
-					{
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio < 9.2.3]",
-							(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""));
-					}
-				}
-				else
-				{
-#endif
-#endif
-#ifdef MODULE_CCCAM
-					tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : "");
-#endif
-#ifdef CS_CACHEEX_AIO
-#if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
-				}
-#endif
-#endif
-#ifdef MODULE_CCCAM
+				tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", enc_oscam);
 			}
 
 			if(cfg.http_showpicons)
 			{
 				char picon_name[64];
-
-				int8_t is_other_proto = 0;
-				if(cccam_client_multics_mode(cl)) { is_other_proto = 1; }
-
-				switch(is_other_proto)
+				if(is_multics)
 				{
-					case 1:
-						snprintf(picon_name, sizeof(picon_name), "%s_r_%d", picon_proto, cc->multics_version[0] | (cc->multics_version[1] << 8));
-						if(picon_exists(picon_name))
+					int32_t mrev = cc->multics_version[0] | (cc->multics_version[1] << 8);
+					snprintf(picon_name, sizeof(picon_name), "%s_r_%d", picon_proto, mrev);
+					if(picon_exists(picon_name))
+					{
+						if(!apicall)
 						{
-							if (!apicall)
-							{
-								tpl_addVar(vars, TPLADD, "CCA", (char *)picon_proto);
-								tpl_addVar(vars, TPLADD, "CCB", "r");
-								tpl_printf(vars, TPLADD, "CCC", "%d", cc->multics_version[0] | (cc->multics_version[1] << 8));
-								tpl_addVar(vars, TPLADD, "CCD", "");
-								tpl_addVar(vars, TPLADD, "CLIENTPROTO", tpl_getTpl(vars, "PROTOCCCAMPIC"));
-							}
-							else
-							{
-								tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s_r_%d",(char *)picon_proto, cc->multics_version[0] | (cc->multics_version[1] << 8));
-							}
+							tpl_addVar(vars, TPLADD, "CCA", (char *)picon_proto);
+							tpl_addVar(vars, TPLADD, "CCB", "r");
+							tpl_printf(vars, TPLADD, "CCC", "%d", mrev);
+							tpl_addVar(vars, TPLADD, "CCD", "");
+							tpl_addVar(vars, TPLADD, "CLIENTPROTO", tpl_getTpl(vars, "PROTOCCCAMPIC"));
 						}
 						else
 						{
-							tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "Multics, revision r%d missing icon: IC_%s_r_%d.tpl",
-								cc->multics_version[0] | (cc->multics_version[1] << 8), picon_proto, cc->multics_version[0] | (cc->multics_version[1] << 8));
+							tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s_r_%d", picon_proto, mrev);
 						}
-						break;
-
-					default:
-						snprintf(picon_name, sizeof(picon_name), "%s_%s_%s", picon_proto, cc->remote_version, cc->remote_build);
-						if(picon_exists(picon_name))
+					}
+					else
+					{
+						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "Multics, revision r%d missing icon: IC_%s_r_%d.tpl",
+							mrev, picon_proto, mrev);
+					}
+				}
+				else
+				{
+					snprintf(picon_name, sizeof(picon_name), "%s_%s_%s", picon_proto, cc->remote_version, cc->remote_build);
+					if(picon_exists(picon_name))
+					{
+						if(!apicall)
 						{
-							if (!apicall)
+							tpl_addVar(vars, TPLADD, "CCA", (char *)picon_proto);
+							tpl_addVar(vars, TPLADD, "CCB", xml_encode(vars, cc->remote_version));
+							tpl_addVar(vars, TPLADD, "CCC", xml_encode(vars, cc->remote_build));
+#if defined(CS_CACHEEX_AIO) && defined(CS_CACHEEX)
+							if(aio_state)
 							{
-								tpl_addVar(vars, TPLADD, "CCA", (char *)picon_proto);
-								tpl_addVar(vars, TPLADD, "CCB", xml_encode(vars, cc->remote_version));
-								tpl_addVar(vars, TPLADD, "CCC", xml_encode(vars, cc->remote_build));
-#ifdef CS_CACHEEX_AIO
-#if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
-								if(cl->reader && cl->reader->cacheex.feature_bitfield)
-								{
-									if(cl->reader->cacheex.feature_bitfield & 32)
-									{
-										tpl_printf(vars, TPLADD, "CCD", "%s [cx-aio %s]",
-											(cc->extended_mode ? xml_encode(vars, cc->remote_oscam) : ""),
-											xml_encode(vars, cl->reader->cacheex.aio_version));
-									}
-									else if(cl->reader->cacheex.feature_bitfield)
-									{
-										tpl_printf(vars, TPLADD, "CCD", "%s [cx-aio < 9.2.3]",
-											(cc->extended_mode ? xml_encode(vars, cc->remote_oscam) : ""));
-									}
-								}
-								else if(cl->account && cl->account->cacheex.feature_bitfield)
-								{
-									if(cl->account->cacheex.feature_bitfield & 32)
-									{
-										tpl_printf(vars, TPLADD, "CCD", "%s [cx-aio %s]",
-											(cc->extended_mode ? xml_encode(vars, cc->remote_oscam) : ""),
-											xml_encode(vars, cl->account->cacheex.aio_version));
-									}
-									else if(cl->account->cacheex.feature_bitfield)
-									{
-										tpl_printf(vars, TPLADD, "CCD", "%s [cx-aio < 9.2.3]",
-											(cc->extended_mode ? xml_encode(vars, cc->remote_oscam) : ""));
-									}
-								}
-								else
-								{
-#endif
-#endif
-									tpl_addVar(vars, TPLADD, "CCD", cc->extended_mode ? xml_encode(vars, cc->remote_oscam) : "");
-#ifdef CS_CACHEEX_AIO
-#if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
-								}
-#endif
-#endif
-								tpl_addVar(vars, TPLADD, "CLIENTPROTO", tpl_getTpl(vars, "PROTOCCCAMPIC"));
+								tpl_printf(vars, TPLADD, "CCD", "%s [cx-aio %s]",
+									cc->extended_mode ? xml_encode(vars, cc->remote_oscam) : "",
+									xml_encode(vars, aiover));
 							}
 							else
+#endif
 							{
-								tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s_%s_%s", (char *)picon_proto, enc_ver, enc_bld);
+								tpl_addVar(vars, TPLADD, "CCD", cc->extended_mode ? xml_encode(vars, cc->remote_oscam) : "");
 							}
+							tpl_addVar(vars, TPLADD, "CLIENTPROTO", tpl_getTpl(vars, "PROTOCCCAMPIC"));
 						}
 						else
 						{
+							tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s_%s_%s", picon_proto, enc_ver, enc_bld);
+						}
+					}
+					else
+					{
+#if defined(CS_CACHEEX_AIO) && defined(CS_CACHEEX)
+						if(aio_state)
+						{
+							tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio %s] missing icon: IC_%s_%s_%s.tpl",
+								enc_oscam, webif_encode_value(vars, aiover, apicall), picon_proto, enc_ver, enc_bld);
+						}
+						else
 #endif
-#ifdef CS_CACHEEX_AIO
-#if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
-							if(cl->reader && cl->reader->cacheex.feature_bitfield)
-							{
-								if(cl->reader->cacheex.feature_bitfield & 32)
-								{
-									tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio %s] missing icon: IC_%s_%s_%s.tpl",
-										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""),
-										webif_encode_value(vars, cl->reader->cacheex.aio_version, apicall), picon_proto, enc_ver, enc_bld);
-								}
-								else if(cl->reader->cacheex.feature_bitfield)
-								{
-									tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio < 9.2.3] missing icon: IC_%s_%s_%s.tpl",
-										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""), picon_proto, enc_ver, enc_bld);
-								}
-							}
-							else if(cl->account && cl->account->cacheex.feature_bitfield)
-							{
-								if(cl->account->cacheex.feature_bitfield & 32)
-								{
-									tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio %s] missing icon: IC_%s_%s_%s.tpl",
-										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""),
-										webif_encode_value(vars, cl->account->cacheex.aio_version, apicall), picon_proto, enc_ver, enc_bld);
-								}
-								else if(cl->account->cacheex.feature_bitfield)
-								{
-									tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s [cx-aio < 9.2.3] missing icon: IC_%s_%s_%s.tpl",
-										(cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : ""), picon_proto, enc_ver, enc_bld);
-								}
-							}
-							else
-							{
-#endif
-#endif
-#ifdef MODULE_CCCAM
+						{
 							tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "%s missing icon: IC_%s_%s_%s.tpl",
-								cc->extended_mode ? webif_encode_value(vars, cc->remote_oscam, apicall) : "", picon_proto, enc_ver, enc_bld);
-#ifdef CS_CACHEEX_AIO
-#if defined(MODULE_CCCAM) && defined(CS_CACHEEX)
-							}
-#endif
-#endif
+								enc_oscam, picon_proto, enc_ver, enc_bld);
 						}
-						break;
+					}
 				}
 			}
 		}
 		return;
 	}
 #endif
-#ifdef CS_CACHEEX_AIO
-#if (defined(MODULE_CAMD35) || defined(MODULE_CAMD35_TCP)) && defined(CS_CACHEEX)
+#if defined(CS_CACHEEX_AIO) && (defined(MODULE_CAMD35) || defined(MODULE_CAMD35_TCP)) && defined(CS_CACHEEX)
 	if(strncmp(proto, "cs3", 3) == 0)
 	{
+		char aiover[32];
+		int8_t aio_state = webif_get_cacheex_aio_ver(cl, true, aiover, sizeof(aiover));
+
 		tpl_addVar(vars, TPLADDONCE, "CLIENTPROTO", (char *)proto);
 		tpl_addVar(vars, TPLADDONCE, "CLIENTPROTOSORT", (char *)proto);
-		tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", "");
-
-		char aiover[32];
-		aiover[0] = '\0';
-
-		if(cl->account && cl->cacheex_aio_checked)
-		{
-			if(cl->account->cacheex.feature_bitfield & 32)
-			{
-				snprintf(aiover, sizeof(aiover), "%s", cl->account->cacheex.aio_version);
-				tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", webif_encode_value(vars, aiover, apicall));
-			}
-			else if(cl->account->cacheex.feature_bitfield)
-			{
-				snprintf(aiover, sizeof(aiover), "< 9.2.3");
-				tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", webif_encode_value(vars, "[cx-aio < 9.2.3]", apicall));
-			}
-		}
-
-		if(cl->reader && cl->cacheex_aio_checked)
-		{
-			if(cl->reader->cacheex.feature_bitfield & 32)
-			{
-				snprintf(aiover, sizeof(aiover), "%s", cl->reader->cacheex.aio_version);
-				tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", webif_encode_value(vars, aiover, apicall));
-			}
-			else if(cl->reader->cacheex.feature_bitfield)
-			{
-				snprintf(aiover, sizeof(aiover), "< 9.2.3");
-				tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", webif_encode_value(vars, "[cx-aio < 9.2.3]", apicall));
-			}
-		}
+		if(aio_state == 2)
+			{ tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", webif_encode_value(vars, aiover, apicall)); }
+		else if(aio_state == 1)
+			{ tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", webif_encode_value(vars, "[cx-aio < 9.2.3]", apicall)); }
+		else
+			{ tpl_addVar(vars, TPLADD, "CLIENTPROTOTITLE", ""); }
 
 		if(cfg.http_showpicons)
 		{
-			tpl_addVar(vars, TPLADDONCE, "CLIENTPROTO", (char *)proto);
-
 			char picon_name[64];
 			snprintf(picon_name, sizeof(picon_name), "%s", picon_proto);
 			if(picon_exists(picon_name))
 			{
-				if (!apicall)
+				if(!apicall)
 				{
 					tpl_addVar(vars, TPLADD, "CAMD3A", (char *)picon_proto);
-					if(aiover[0] == '\0')
-						tpl_addVar(vars, TPLADD, "AIOVER", "");
+					if(aio_state)
+						{ tpl_printf(vars, TPLADD, "AIOVER", "[cx-aio %s]", xml_encode(vars, aiover)); }
 					else
-						tpl_printf(vars, TPLADD, "AIOVER", "[cx-aio %s]", xml_encode(vars, aiover));
-
+						{ tpl_addVar(vars, TPLADD, "AIOVER", ""); }
 					tpl_addVar(vars, TPLADD, "CLIENTPROTO", tpl_getTpl(vars, "PROTOCAMD3AIOPIC"));
 				}
 				else
 				{
-					tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s",(char *)picon_proto);
+					tpl_printf(vars, TPLADDONCE, "PROTOICON", "%s", picon_proto);
 				}
 			}
-			else
+			else if(cl->cacheex_aio_checked && (cl->account || cl->reader))
 			{
-				if(cl->account && cl->cacheex_aio_checked)
-				{
-					if(cl->account->cacheex.feature_bitfield & 32)
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s.tpl [cx-aio %s]", picon_proto, webif_encode_value(vars, cl->account->cacheex.aio_version, apicall));
-					else if(cl->account->cacheex.feature_bitfield)
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s.tpl [cx-aio < 9.2.3]", picon_proto);
-					else
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s.tpl", picon_proto);
-				}
-
-				if(cl->reader && cl->cacheex_aio_checked)
-				{
-					if(cl->reader->cacheex.feature_bitfield & 32)
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s.tpl [cx-aio %s]", picon_proto, webif_encode_value(vars, cl->reader->cacheex.aio_version, apicall));
-					else if(cl->reader->cacheex.feature_bitfield)
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s.tpl [cx-aio < 9.2.3]", picon_proto);
-					else
-						tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s.tpl", picon_proto);
-				}
+				if(aio_state)
+					{ tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s.tpl [cx-aio %s]", picon_proto, webif_encode_value(vars, aiover, apicall)); }
+				else
+					{ tpl_printf(vars, TPLADD, "CLIENTPROTOTITLE", "missing icon: IC_%s.tpl", picon_proto); }
 			}
 		}
 		return;
 	}
-#endif
 #endif
 
 #ifdef HAVE_DVBAPI
