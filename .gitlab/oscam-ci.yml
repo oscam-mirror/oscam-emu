@@ -69,7 +69,11 @@ oscam-test:
   stage: test
   tags:
     - test
-  needs: [oscam-build]
+  needs:
+    - job: oscam-build
+      parallel:
+        matrix:
+          - ARCH: [native]
   variables:
     GIT_STRATEGY: none
   parallel:

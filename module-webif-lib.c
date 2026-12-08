@@ -114,12 +114,60 @@ time_t parse_modifiedsince(char *value)
 	return modifiedheader;
 }
 
+static time_t webif_monotonic_sec(void)
+{
+	struct timespec ts;
+	if(clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		{ return ts.tv_sec > 0 ? ts.tv_sec : 1; }
+	time_t t = time(NULL);
+	return t > 0 ? t : 1;
+}
+
+static void webif_random_bytes(uint8_t *buf, size_t len)
+{
+	if(!buf || len == 0) { return; }
+#ifdef WITH_SSL
+	if(RAND_bytes(buf, (int)len) == 1)
+		{ return; }
+#endif
+	int fd = open("/dev/urandom", O_RDONLY);
+	if(fd >= 0)
+	{
+		size_t got = 0;
+		while(got < len)
+		{
+			ssize_t n = read(fd, buf + got, len - got);
+			if(n < 0)
+			{
+				if(errno == EINTR) { continue; }
+				break;
+			}
+			if(n == 0) { break; }
+			got += (size_t)n;
+		}
+		close(fd);
+		if(got == len) { return; }
+	}
+	get_random_bytes(buf, (uint32_t)len);
+}
+
+/* Generates byte_len random bytes encoded as 2*byte_len hex characters + NUL. */
+void webif_random_hex(char *dst, size_t byte_len)
+{
+	uint8_t raw[32];
+	if(!dst) { return; }
+	if(byte_len > sizeof(raw)) { byte_len = sizeof(raw); }
+	webif_random_bytes(raw, byte_len);
+	char_to_hex(raw, (int32_t)byte_len, (uint8_t *)dst);
+}
+
 /* Calculates a new opaque value. Please note that opaque needs to be at least (MD5_DIGEST_LENGTH * 2) + 1 large. */
 void calculate_opaque(IN_ADDR_T addr, char *opaque)
 {
-	char noncetmp[128];
+	char noncetmp[128], randhex[33];
 	uint8_t md5tmp[MD5_DIGEST_LENGTH];
-	snprintf(noncetmp, sizeof(noncetmp), "%d:%s:%d", (int32_t)time(NULL), cs_inet_ntoa(addr), (int16_t)rand());
+	webif_random_hex(randhex, 16);
+	snprintf(noncetmp, sizeof(noncetmp), "%" PRId64 ":%s:%s", (int64_t)webif_monotonic_sec(), cs_inet_ntoa(addr), randhex);
 	char_to_hex(MD5((uint8_t *)noncetmp, cs_strlen(noncetmp), md5tmp), MD5_DIGEST_LENGTH, (uint8_t *)opaque);
 }
 
@@ -133,38 +181,140 @@ void init_noncelocks(void)
 	}
 }
 
-/* Calculates the currently valid nonce value and copies it to result. Please note that nonce (may be NULL), opaque and result needs to be at least (MD5_DIGEST_LENGTH * 2) + 1 large. */
-void calculate_nonce(char *nonce, char *result, char *opaque)
+/* Checks that s is a NUL-terminated hexadecimal string of exact length expected_len. */
+static bool is_hex_string(const char *s, size_t expected_len)
+{
+	if(!s) { return false; }
+	size_t i;
+	for(i = 0; i < expected_len; ++i)
+	{
+		if(!isxdigit((unsigned char)s[i])) { return false; }
+	}
+	return s[expected_len] == '\0';
+}
+
+static bool parse_auth_nc(const char *s, uint32_t *out)
+{
+	if(!s || !out) { return false; }
+	size_t len = cs_strlen(s);
+	if(len == 0 || len > 8) { return false; }
+	uint32_t val = 0;
+	size_t i;
+	for(i = 0; i < len; ++i)
+	{
+		unsigned char c = (unsigned char)s[i];
+		if(!isxdigit(c)) { return false; }
+		uint32_t digit = (c >= '0' && c <= '9') ? (uint32_t)(c - '0')
+			: (uint32_t)(tolower(c) - 'a' + 10);
+		val = (val << 4) | digit;
+	}
+	if(val == 0) { return false; }
+	*out = val;
+	return true;
+}
+
+static bool consttime_hex_eq(const char *expected, const char *actual, size_t len)
+{
+	if(!expected || !actual || cs_strlen(actual) != len) { return false; }
+	unsigned char diff = 0;
+	size_t i;
+	for(i = 0; i < len; ++i)
+	{
+		diff |= (unsigned char)(tolower((unsigned char)expected[i]) ^ tolower((unsigned char)actual[i]));
+	}
+	return diff == 0;
+}
+
+static bool nonce_accept_nc(struct s_nonce *entry, uint32_t nc)
+{
+	if(nc == 0) { return false; }
+	if(nc > entry->max_nc)
+	{
+		uint32_t diff = nc - entry->max_nc;
+		if(diff >= 64)
+			{ entry->nc_bitmap = 1ULL; }
+		else
+			{ entry->nc_bitmap = (entry->nc_bitmap << diff) | 1ULL; }
+		entry->max_nc = nc;
+		return true;
+	}
+	uint32_t diff = entry->max_nc - nc;
+	if(diff >= 64 || (entry->nc_bitmap & (1ULL << diff)) != 0)
+		{ return false; }
+	entry->nc_bitmap |= (1ULL << diff);
+	return true;
+}
+
+static bool digest_uri_matches(const char *digest_uri, const char *req_uri)
+{
+	if(!digest_uri || !req_uri || !req_uri[0]) { return false; }
+	if(strcmp(digest_uri, req_uri) == 0) { return true; }
+
+	/* Allow RFC 7235 absolute-URI form: http(s)://authority/path[?query] */
+	const char *p = NULL;
+	if(strncasecmp(digest_uri, "http://", 7) == 0) { p = digest_uri + 7; }
+	else if(strncasecmp(digest_uri, "https://", 8) == 0) { p = digest_uri + 8; }
+	if(p)
+	{
+		const char *slash = strchr(p, '/');
+		const char *abs_path = slash ? slash : "/";
+		return strcmp(abs_path, req_uri) == 0;
+	}
+	return false;
+}
+
+static bool calculate_nonce_ex(const char *nonce, char *result, char *opaque, const IN_ADDR_T *addr, uint32_t nc, bool validate_nc)
 {
 	struct s_nonce *noncelist, *prev, *foundnonce = NULL, *foundopaque = NULL, *foundexpired = NULL;
-	int32_t bucket = opaque[0] % AUTHNONCEHASHBUCKETS;
-	time_t now = time(NULL);
+	int32_t bucket = (unsigned char)opaque[0] % AUTHNONCEHASHBUCKETS;
+	time_t now = webif_monotonic_sec();
+	bool matched = false;
+	uint32_t count = 0;
+	IN_ADDR_T peer_addr;
+	memset(&peer_addr, 0, sizeof(peer_addr));
+	if(addr) { peer_addr = *addr; }
+
 	cs_writelock(__func__, &nonce_lock[bucket]);
-	for(noncelist = nonce_first[bucket], prev = NULL; noncelist; prev = noncelist, noncelist = noncelist->next)
+	for(noncelist = nonce_first[bucket], prev = NULL; noncelist; prev = noncelist, noncelist = noncelist->next, ++count)
 	{
-		if(now > noncelist->expirationdate)
+		if(now > noncelist->expirationdate || count >= AUTHNONCEMAXPERBUCKET)
 		{
 			if(prev) { prev->next = NULL; }
-			else
-			{
-				nonce_first[bucket] = NULL;
-			}
+			else { nonce_first[bucket] = NULL; }
 			foundexpired = noncelist;
 			break;
 		}
 		if(nonce && !memcmp(noncelist->nonce, nonce, (MD5_DIGEST_LENGTH * 2) + 1))
 		{
-			memcpy(result, noncelist->nonce, (MD5_DIGEST_LENGTH * 2) + 1);
-			foundnonce = noncelist;
-			if(!noncelist->firstuse) { noncelist->firstuse = now; }
-			else if(now - foundnonce->firstuse > AUTHNONCEVALIDSECS)
+			if(noncelist->firstuse && now - noncelist->firstuse > AUTHNONCEVALIDSECS)
 			{
 				if(prev) { prev->next = noncelist->next; }
-				else
+				else { nonce_first[bucket] = noncelist->next; }
+				noncelist->next = foundexpired;
+				foundexpired = noncelist;
+				break;
+			}
+			if(validate_nc)
+			{
+				if(noncelist->firstuse && addr && !IP_EQUAL(noncelist->addr, peer_addr))
 				{
-					nonce_first[bucket] = noncelist->next;
+					/* Nonce already bound to a different client IP; issue a fresh nonce */
+					break;
+				}
+				if(!nonce_accept_nc(noncelist, nc))
+				{
+					/* Replayed or invalid nc; issue a fresh nonce */
+					break;
 				}
 			}
+			if(!noncelist->firstuse)
+			{
+				noncelist->firstuse = now;
+				if(addr) { IP_ASSIGN(noncelist->addr, peer_addr); }
+			}
+			memcpy(result, noncelist->nonce, (MD5_DIGEST_LENGTH * 2) + 1);
+			foundnonce = noncelist;
+			matched = true;
 			break;
 		}
 		else if(!noncelist->firstuse && !memcmp(noncelist->opaque, opaque, (MD5_DIGEST_LENGTH * 2) + 1))
@@ -172,20 +322,14 @@ void calculate_nonce(char *nonce, char *result, char *opaque)
 			foundopaque = noncelist;
 		}
 	}
-	if(foundnonce && now - foundnonce->firstuse > AUTHNONCEVALIDSECS)
-	{
-		NULLFREE(foundnonce);
-		foundnonce = NULL;
-	}
 	if(!foundnonce && foundopaque)
 		{ memcpy(result, foundopaque->nonce, (MD5_DIGEST_LENGTH * 2) + 1); }
 	if(!foundnonce && !foundopaque)
 	{
-		char noncetmp[128], randstr[16];
+		char noncetmp[128], randhex[33];
 		uint8_t md5tmp[MD5_DIGEST_LENGTH];
-		get_random_bytes((uint8_t *)randstr, sizeof(randstr) - 1);
-		randstr[sizeof(randstr) - 1] = '\0';
-		snprintf(noncetmp, sizeof(noncetmp), "%d:%s:%s", (int32_t)now, randstr, noncekey);
+		webif_random_hex(randhex, 16);
+		snprintf(noncetmp, sizeof(noncetmp), "%" PRId64 ":%s:%s", (int64_t)now, randhex, noncekey);
 		char_to_hex(MD5((uint8_t *)noncetmp, cs_strlen(noncetmp), md5tmp), MD5_DIGEST_LENGTH, (uint8_t *)result);
 		if(cs_malloc(&noncelist, sizeof(struct s_nonce)))
 		{
@@ -195,6 +339,20 @@ void calculate_nonce(char *nonce, char *result, char *opaque)
 			noncelist->next = nonce_first[bucket];
 			nonce_first[bucket] = noncelist;
 		}
+		/* Enforce bucket cap after prepending if the loop terminated early */
+		uint32_t seen = 0;
+		for(noncelist = nonce_first[bucket], prev = NULL; noncelist; prev = noncelist, noncelist = noncelist->next, ++seen)
+		{
+			if(seen >= AUTHNONCEMAXPERBUCKET)
+			{
+				if(prev) { prev->next = NULL; }
+				struct s_nonce *tail = noncelist;
+				while(tail->next) { tail = tail->next; }
+				tail->next = foundexpired;
+				foundexpired = noncelist;
+				break;
+			}
+		}
 	}
 	cs_writeunlock(__func__, &nonce_lock[bucket]);
 	while(foundexpired)
@@ -203,6 +361,13 @@ void calculate_nonce(char *nonce, char *result, char *opaque)
 		foundexpired = foundexpired->next;
 		NULLFREE(prev);
 	}
+	return matched;
+}
+
+/* Calculates the currently valid nonce value and copies it to result. Please note that nonce (may be NULL), opaque and result needs to be at least (MD5_DIGEST_LENGTH * 2) + 1 large. */
+void calculate_nonce(char *nonce, char *result, char *opaque)
+{
+	calculate_nonce_ex(nonce, result, opaque, NULL, 0, false);
 }
 
 static void md5_update_str(MD5_CTX *ctx, const char *s)
@@ -273,16 +438,7 @@ int32_t check_auth(char *authstring, char *method, char *path, IN_ADDR_T addr, c
 		}
 	}
 
-	if(strncmp(uri, path, cs_strlen(path)) == 0) { uriok = 1; }
-	else
-	{
-		pch2 = uri;
-		for(pch = uri; pch[0] != '\0'; ++pch)
-		{
-			if(pch[0] == '/') { pch2 = pch; }
-			if(strncmp(pch2, path, cs_strlen(path)) == 0) { uriok = 1; }
-		}
-	}
+	if(digest_uri_matches(uri, path)) { uriok = 1; }
 	if(uriok == 1 && streq(username, cfg.http_user))
 	{
 		char A1[(MD5_DIGEST_LENGTH * 2) + 1], A2[(MD5_DIGEST_LENGTH * 2) + 1], A3[(MD5_DIGEST_LENGTH * 2) + 1];
@@ -318,13 +474,18 @@ int32_t check_auth(char *authstring, char *method, char *path, IN_ADDR_T addr, c
 		MD5_Final(md5tmp, &ctx);
 		char_to_hex(md5tmp, MD5_DIGEST_LENGTH, (uint8_t *)A3);
 
-		if(strcmp(A3, authresponse) == 0)
+		if(consttime_hex_eq(A3, authresponse, MD5_DIGEST_LENGTH * 2))
 		{
-			if(cs_strlen(opaque) != MD5_DIGEST_LENGTH * 2) { calculate_opaque(addr, opaque); }
-			calculate_nonce(authnonce, expectednonce, opaque);
-			if(strcmp(expectednonce, authnonce) == 0) { authok = 1; }
+			uint32_t nc_val = 0;
+			bool nc_ok = parse_auth_nc(authnc, &nc_val);
+			if(!is_hex_string(opaque, MD5_DIGEST_LENGTH * 2)) { calculate_opaque(addr, opaque); }
+			if(nc_ok && calculate_nonce_ex(authnonce, expectednonce, opaque, &addr, nc_val, true))
+			{
+				authok = 1;
+			}
 			else
 			{
+				if(!nc_ok) { calculate_nonce(NULL, expectednonce, opaque); }
 				authok = 2;
 				cs_log_dbg(D_TRACE, "WebIf: Received stale header from %s (nonce=%s, expectednonce=%s, opaque=%s).", cs_inet_ntoa(addr), authnonce, expectednonce, opaque);
 			}
@@ -409,52 +570,80 @@ int32_t webif_read(char *buf, int32_t num, FILE *f)
 		return read(fileno(f), buf, num);
 }
 
+static void webif_buf_appendf(char **pos, size_t *rem, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void webif_buf_appendf(char **pos, size_t *rem, const char *fmt, ...)
+{
+	if(*rem <= 1) { return; }
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(*pos, *rem, fmt, ap);
+	va_end(ap);
+	if(n > 0)
+	{
+		if((size_t)n >= *rem)
+		{
+			*pos += *rem - 1;
+			*rem = 1;
+		}
+		else
+		{
+			*pos += n;
+			*rem -= (size_t)n;
+		}
+	}
+}
+
 void send_headers(FILE *f, int32_t status, char *title, char *extra, char *mime, int32_t cache, int64_t length, char *content, int8_t forcePlain)
 {
 	time_t now;
 	char timebuf[32];
-	char buf[sizeof(PROTOCOL) + sizeof(SERVER) + cs_strlen(title) + (extra == NULL ? 0 : cs_strlen(extra) + 2) + (mime == NULL ? 0 : cs_strlen(mime) + 2) + 350];
+	char buf[sizeof(PROTOCOL) + sizeof(SERVER) + cs_strlen(title) + (extra == NULL ? 0 : cs_strlen(extra) + 2) + (mime == NULL ? 0 : cs_strlen(mime) + 2) + 512];
 	char *pos = buf;
+	size_t rem = sizeof(buf);
 	struct tm timeinfo;
 
-	pos += snprintf(pos, sizeof(buf) - (pos - buf), "%s %d %s\r\n", PROTOCOL, status, title);
-	pos += snprintf(pos, sizeof(buf) - (pos - buf), "Server: %s\r\n", SERVER);
+	buf[0] = '\0';
+	webif_buf_appendf(&pos, &rem, "%s %d %s\r\n", PROTOCOL, status, title);
+	webif_buf_appendf(&pos, &rem, "Server: %s\r\n", SERVER);
 
 	now = time(NULL);
 	cs_gmtime_r(&now, &timeinfo);
 	strftime(timebuf, sizeof(timebuf), RFC1123FMT, &timeinfo);
-	pos += snprintf(pos, sizeof(buf) - (pos - buf), "Date: %s\r\n", timebuf);
+	webif_buf_appendf(&pos, &rem, "Date: %s\r\n", timebuf);
+	webif_buf_appendf(&pos, &rem, "X-Content-Type-Options: nosniff\r\n");
+	webif_buf_appendf(&pos, &rem, "X-Frame-Options: SAMEORIGIN\r\n");
+	webif_buf_appendf(&pos, &rem, "Referrer-Policy: no-referrer\r\n");
 
 	if(extra)
-		{ pos += snprintf(pos, sizeof(buf) - (pos - buf), "%s\r\n", extra); }
+		{ webif_buf_appendf(&pos, &rem, "%s\r\n", extra); }
 
 	if(mime)
-		{ pos += snprintf(pos, sizeof(buf) - (pos - buf), "Content-Type: %s\r\n", mime); }
+		{ webif_buf_appendf(&pos, &rem, "Content-Type: %s\r\n", mime); }
 
 	if(status != 304)
 	{
 		if(!cache)
 		{
-			pos += snprintf(pos, sizeof(buf) - (pos - buf), "Cache-Control: no-store, no-cache, must-revalidate\r\n");
-			pos += snprintf(pos, sizeof(buf) - (pos - buf), "Expires: Sat, 10 Jan 2000 05:00:00 GMT\r\n");
+			webif_buf_appendf(&pos, &rem, "Cache-Control: no-store, no-cache, must-revalidate\r\n");
+			webif_buf_appendf(&pos, &rem, "Expires: Sat, 10 Jan 2000 05:00:00 GMT\r\n");
 		}
 		else
 		{
-			pos += snprintf(pos, sizeof(buf) - (pos - buf), "Cache-Control: public, max-age=7200\r\n");
+			webif_buf_appendf(&pos, &rem, "Cache-Control: public, max-age=7200\r\n");
 		}
-		pos += snprintf(pos, sizeof(buf) - (pos - buf), "Content-Length: %" PRId64 "\r\n", length);
-		pos += snprintf(pos, sizeof(buf) - (pos - buf), "Last-Modified: %s\r\n", timebuf);
+		webif_buf_appendf(&pos, &rem, "Content-Length: %" PRId64 "\r\n", length);
+		webif_buf_appendf(&pos, &rem, "Last-Modified: %s\r\n", timebuf);
 		if(content)
 		{
 			uint32_t checksum = (uint32_t)crc32(0L, (uint8_t *)content, (uint32_t)length);
-			pos += snprintf(pos, sizeof(buf) - (pos - buf), "ETag: \"%u\"\r\n", checksum == 0 ? 1 : checksum);
+			webif_buf_appendf(&pos, &rem, "ETag: \"%u\"\r\n", checksum == 0 ? 1 : checksum);
 		}
 	}
 	if(*(int8_t *)pthread_getspecific(getkeepalive))
-		{ pos += snprintf(pos, sizeof(buf) - (pos - buf), "Connection: Keep-Alive\r\n"); }
+		{ webif_buf_appendf(&pos, &rem, "Connection: Keep-Alive\r\n"); }
 	else
-		{ pos += snprintf(pos, sizeof(buf) - (pos - buf), "Connection: close\r\n"); }
-	snprintf(pos, sizeof(buf) - (pos - buf), "\r\n");
+		{ webif_buf_appendf(&pos, &rem, "Connection: close\r\n"); }
+	webif_buf_appendf(&pos, &rem, "\r\n");
 	if(forcePlain == 1) { fwrite(buf, 1, cs_strlen(buf), f); }
 	else { webif_write(buf, f); }
 }
@@ -501,9 +690,9 @@ void send_file(FILE *f, char *filename, char *subdir, time_t modifiedheader, uin
 	if(!strcmp(filename, "CSS"))
 	{
 		filename = cfg.http_css ? cfg.http_css : "";
-		if(subdir && cs_strlen(subdir) > 0)
+		if(cfg.http_tpl && cfg.http_tpl[0] && subdir && cs_strlen(subdir) > 0)
 		{
-			filename = tpl_getFilePathInSubdir(cfg.http_tpl ? cfg.http_tpl : "", subdir, "site", ".css", path, 255);
+			filename = tpl_getFilePathInSubdir(cfg.http_tpl, subdir, "site", ".css", path, sizeof(path));
 		}
 		mimetype = "text/css";
 		filen = 1;
@@ -511,46 +700,50 @@ void send_file(FILE *f, char *filename, char *subdir, time_t modifiedheader, uin
 	else if(!strcmp(filename, "JS"))
 	{
 		filename = cfg.http_jscript ? cfg.http_jscript : "";
-		if(subdir && cs_strlen(subdir) > 0)
+		if(cfg.http_tpl && cfg.http_tpl[0] && subdir && cs_strlen(subdir) > 0)
 		{
-			filename = tpl_getFilePathInSubdir(cfg.http_tpl ? cfg.http_tpl : "", subdir, "oscam", ".js", path, 255);
+			filename = tpl_getFilePathInSubdir(cfg.http_tpl, subdir, "oscam", ".js", path, sizeof(path));
 		}
 		mimetype = "text/javascript";
 		filen = 2;
 	}
 	else if(!strcmp(filename, "JQ"))
 	{
-		if(subdir && cs_strlen(subdir) > 0)
+		filename = "";
+		if(cfg.http_tpl && cfg.http_tpl[0] && subdir && cs_strlen(subdir) > 0)
 		{
-			filename = tpl_getFilePathInSubdir(cfg.http_tpl ? cfg.http_tpl : "", subdir, "jquery", ".js", path, 255);
+			filename = tpl_getFilePathInSubdir(cfg.http_tpl, subdir, "jquery", ".js", path, sizeof(path));
 		}
 		mimetype = "text/javascript";
 		filen = 3;
 	}
 
-	if(cs_strlen(filename) > 0 && file_exists(filename))
+	struct stat st;
+	if(cs_strlen(filename) > 0 && stat(filename, &st) == 0 && S_ISREG(st.st_mode))
 	{
-		struct stat st;
 		FILE *fp = NULL;
 		int32_t readen = 0;
 		uint32_t CSS_sz = 0;
 		char separator[255];
 
-		stat(filename, &st);
 		moddate = st.st_mtime;
 		memset(separator, 0, sizeof(separator));
 
 		if(filen == 1 && cfg.http_prepend_embedded_css)    // Prepend Embedded CSS
 		{
 			CSS = tpl_getUnparsedTpl("CSS", 1, "");
-			snprintf(separator, sizeof(separator), "\n/* Begin embedded CSS File: %s */\n", cfg.http_css);
+			snprintf(separator, sizeof(separator), "\n/* Begin embedded CSS File: %s */\n", cfg.http_css ? cfg.http_css : filename);
 		}
 
 		// We need at least size 1 or keepalive gets problems on some browsers...
 		if(st.st_size > 0)
 		{
 			if((fp = fopen(filename, "r")) == NULL)
+			{
+				send_error500(f);
+				NULLFREE(CSS);
 				return;
+			}
 
 			if (CSS)
 				CSS_sz += cs_strlen(CSS);
@@ -559,6 +752,7 @@ void send_file(FILE *f, char *filename, char *subdir, time_t modifiedheader, uin
 			{
 				send_error500(f);
 				fclose(fp);
+				NULLFREE(CSS);
 				return;
 			}
 
@@ -944,11 +1138,11 @@ static bool add_ext(X509 *cert, int nid, char *value)
 static bool create_certificate(const char *path)
 {
 	X509 *pcert = NULL;
-	X509_NAME * subject_name;
-	X509_NAME * issuer_name;
+	X509_NAME *subject_name = NULL;
+	X509_NAME *issuer_name = NULL;
 	EVP_PKEY *pkey = NULL;
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
-	RSA * rsa_key = NULL;
+	RSA *rsa_key = NULL;
 #elif OPENSSL_VERSION_NUMBER < 0x30000000L
 	EC_KEY *ec_key = NULL;
 #endif
@@ -968,145 +1162,178 @@ static bool create_certificate(const char *path)
 	"ECDSA"
 #endif
 	);
-	if ((pkey = EVP_PKEY_new()))
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	pkey = EVP_EC_gen(SN_X9_62_prime256v1); //prime256v1
+	if (!pkey)
 	{
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-		if (!(rsa_key = RSA_generate_key(4096, RSA_F4, NULL, NULL)))
-		{
-			goto err;
-		}
-		if (!EVP_PKEY_assign_RSA(pkey, rsa_key))
-		{
-			goto err;
-		}
-		rsa_key = NULL;
-#elif OPENSSL_VERSION_NUMBER < 0x30000000L
-		if (!(ec_key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1))) //prime256v1
-		{
-			goto err;
-		}
-		if (!EC_KEY_generate_key(ec_key))
-		{
-			goto err;
-		}
-		if (!EVP_PKEY_assign_EC_KEY(pkey, ec_key))
-		{
-			goto err;
-		}
-		ec_key = NULL;
-#else
-		pkey = EVP_EC_gen(SN_X9_62_prime256v1); //prime256v1
-#endif
-		if ((pcert = X509_new()))
-		{
-			X509_set_pubkey(pcert, pkey);
-			// serialNumber
-			if (!X509_set_version(pcert, 2L))
-			{
-				goto err;
-			}
-
-			// serialNumber
-			if ((serial_number = BN_new()))
-			{
-#if OPENSSL_VERSION_NUMBER < 0x10100000L
-				if (!BN_pseudo_rand(serial_number, 64, 0, 0))
-				{
-					goto err;
-				}
-#else
-				if (!BN_rand(serial_number, 64, 0, 0))
-				{
-					goto err;
-				}
-#endif
-				asn1_serial_number = X509_get_serialNumber(pcert);
-				if (!asn1_serial_number)
-				{
-					goto err;
-				}
-				if (!BN_to_ASN1_INTEGER(serial_number, asn1_serial_number))
-				{
-					goto err;
-				}
-
-				// subject + issuer
-				if ((subject_name = X509_NAME_new()) && (issuer_name = X509_NAME_new()))
-				{
-					if (!X509_NAME_add_entry_by_NID(subject_name, NID_commonName, MBSTRING_UTF8, (unsigned char *) cn, cn_len, -1, 0))
-					{
-						goto err;
-					}
-					if (!X509_set_subject_name(pcert, subject_name))
-					{
-						goto err;
-					}
-
-					if (!X509_NAME_add_entry_by_NID(issuer_name, NID_commonName, MBSTRING_UTF8, (unsigned char *) cn, cn_len, -1, 0))
-					{
-						goto err;
-					}
-					if (!X509_set_issuer_name(pcert, issuer_name))
-					{
-						goto err;
-					}
-
-					// expiration
-					X509_gmtime_adj(X509_getm_notBefore(pcert), 0);
-					X509_gmtime_adj(X509_getm_notAfter(pcert), CERT_EXPIRY_TIME);
-
-					// X.509 V3 extensions
-					add_ext(pcert, NID_basic_constraints, "CA:FALSE" );
-					add_ext(pcert, NID_key_usage, "nonRepudiation, digitalSignature, keyEncipherment" );
-					add_ext(pcert, NID_ext_key_usage, "clientAuth, serverAuth" );
-					snprintf(san, sizeof(san), "DNS:%s, DNS:%s.local, IP:127.0.0.1, IP:::1", cn, cn);
-					add_ext(pcert, NID_subject_alt_name, san);
-
-					// sign certificate with private key
-					X509_sign(pcert, pkey, EVP_sha256());
-
-					// write private key and certificate to file
-					FILE * pemfile;
-					if ((pemfile = fopen(path, "w")))
-					{
-						PEM_write_PrivateKey(pemfile, pkey, NULL, NULL, 0, NULL, NULL);
-						PEM_write_X509(pemfile, pcert);
-						fclose(pemfile);
-						ret = true;
-					}
-					else
-					{
-						cs_log("can't write to file %s", path);
-						goto err;
-					}
-				}
-				else
-				{
-					cs_log("Error: X509_NAME_new() failed");
-				}
-			}
-			else
-			{
-				cs_log("Error: BN_new() failed");
-			}
-		}
-		else
-		{
-			cs_log("Error: X509_new() failed");
-		}
+		cs_log("Error: EVP_EC_gen() failed");
+		goto err;
 	}
-	else
+#else
+	if (!(pkey = EVP_PKEY_new()))
 	{
 		cs_log("Error: EVP_PKEY_new() failed");
+		goto err;
+	}
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+	if (!(rsa_key = RSA_generate_key(4096, RSA_F4, NULL, NULL)))
+	{
+		goto err;
+	}
+	if (!EVP_PKEY_assign_RSA(pkey, rsa_key))
+	{
+		goto err;
+	}
+	rsa_key = NULL;
+#else
+	if (!(ec_key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1))) //prime256v1
+	{
+		goto err;
+	}
+	if (!EC_KEY_generate_key(ec_key))
+	{
+		goto err;
+	}
+	if (!EVP_PKEY_assign_EC_KEY(pkey, ec_key))
+	{
+		goto err;
+	}
+	ec_key = NULL;
+#endif
+#endif
+	if (!(pcert = X509_new()))
+	{
+		cs_log("Error: X509_new() failed");
+		goto err;
+	}
+	if (!X509_set_pubkey(pcert, pkey))
+	{
+		goto err;
+	}
+	// version
+	if (!X509_set_version(pcert, 2L))
+	{
+		goto err;
+	}
+
+	// serialNumber
+	if (!(serial_number = BN_new()))
+	{
+		cs_log("Error: BN_new() failed");
+		goto err;
+	}
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+	if (!BN_pseudo_rand(serial_number, 64, 0, 0))
+	{
+		goto err;
+	}
+#else
+	if (!BN_rand(serial_number, 64, 0, 0))
+	{
+		goto err;
+	}
+#endif
+	asn1_serial_number = X509_get_serialNumber(pcert);
+	if (!asn1_serial_number)
+	{
+		goto err;
+	}
+	if (!BN_to_ASN1_INTEGER(serial_number, asn1_serial_number))
+	{
+		goto err;
+	}
+
+	// subject + issuer
+	subject_name = X509_NAME_new();
+	issuer_name = X509_NAME_new();
+	if (!subject_name || !issuer_name)
+	{
+		cs_log("Error: X509_NAME_new() failed");
+		goto err;
+	}
+	if (!X509_NAME_add_entry_by_NID(subject_name, NID_commonName, MBSTRING_UTF8, (unsigned char *) cn, cn_len, -1, 0))
+	{
+		goto err;
+	}
+	if (!X509_set_subject_name(pcert, subject_name))
+	{
+		goto err;
+	}
+
+	if (!X509_NAME_add_entry_by_NID(issuer_name, NID_commonName, MBSTRING_UTF8, (unsigned char *) cn, cn_len, -1, 0))
+	{
+		goto err;
+	}
+	if (!X509_set_issuer_name(pcert, issuer_name))
+	{
+		goto err;
+	}
+
+	// expiration
+	X509_gmtime_adj(X509_getm_notBefore(pcert), 0);
+	X509_gmtime_adj(X509_getm_notAfter(pcert), CERT_EXPIRY_TIME);
+
+	// X.509 V3 extensions
+	add_ext(pcert, NID_basic_constraints, "CA:FALSE" );
+	add_ext(pcert, NID_key_usage, "nonRepudiation, digitalSignature, keyEncipherment" );
+	add_ext(pcert, NID_ext_key_usage, "clientAuth, serverAuth" );
+	snprintf(san, sizeof(san), "DNS:%s, DNS:%s.local, IP:127.0.0.1, IP:::1", cn, cn);
+	add_ext(pcert, NID_subject_alt_name, san);
+
+	// sign certificate with private key
+	if (!X509_sign(pcert, pkey, EVP_sha256()))
+	{
+		goto err;
+	}
+
+	// write private key and certificate to file with owner-only permissions
+	{
+		int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd < 0)
+		{
+			cs_log("can't write to file %s", path);
+			goto err;
+		}
+		FILE *pemfile = fdopen(fd, "w");
+		if (!pemfile)
+		{
+			close(fd);
+			cs_log("can't write to file %s", path);
+			goto err;
+		}
+		bool write_ok = (PEM_write_PrivateKey(pemfile, pkey, NULL, NULL, 0, NULL, NULL) == 1)
+			&& (PEM_write_X509(pemfile, pcert) == 1);
+		if (fclose(pemfile) != 0 || !write_ok)
+		{
+			cs_log("can't write to file %s", path);
+			goto err;
+		}
+		ret = true;
 	}
 
 err:
-	ERR_print_errors_fp(stderr);
+	if (!ret)
+	{
+		ERR_print_errors_fp(stderr);
+	}
+	if (subject_name)
+	{
+		X509_NAME_free(subject_name);
+	}
+	if (issuer_name)
+	{
+		X509_NAME_free(issuer_name);
+	}
 	if (pkey)
 	{
 		EVP_PKEY_free(pkey);
 	}
-#if OPENSSL_VERSION_NUMBER >= 0x10100000L && OPENSSL_VERSION_NUMBER < 0x30000000L
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+	if (rsa_key)
+	{
+		RSA_free(rsa_key);
+	}
+#elif OPENSSL_VERSION_NUMBER < 0x30000000L
 	if (ec_key)
 	{
 		EC_KEY_free(ec_key);
@@ -1132,9 +1359,15 @@ SSL_CTX *SSL_Webif_Init(void)
 
 	static const char *cs_cert = "oscam.pem";
 
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
 	// set locking callbacks for SSL
 	int32_t i, num = CRYPTO_num_locks();
 	lock_cs = (CS_MUTEX_LOCK *) OPENSSL_malloc(num * sizeof(CS_MUTEX_LOCK));
+	if(!lock_cs)
+	{
+		cs_log("SSL: Out of memory allocating lock_cs");
+		return NULL;
+	}
 
 	for(i = 0; i < num; ++i)
 	{
@@ -1147,8 +1380,11 @@ SSL_CTX *SSL_Webif_Init(void)
 	CRYPTO_set_dynlock_create_callback(SSL_dyn_create_function);
 	CRYPTO_set_dynlock_lock_callback(SSL_dyn_lock_function);
 	CRYPTO_set_dynlock_destroy_callback(SSL_dyn_destroy_function);
+#endif
 
 	ctx = SSL_CTX_new(SSLv23_server_method());
+	if(!ctx)
+		{ goto out_err; }
 
 #if defined(SSL_CTX_set_ecdh_auto)
 		(void) SSL_CTX_set_ecdh_auto(ctx, 1);
@@ -1171,7 +1407,7 @@ SSL_CTX *SSL_Webif_Init(void)
 	}
 
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
-	SSL_CTX_set_min_proto_version(ctx, SSL3_VERSION);
+	SSL_CTX_set_min_proto_version(ctx, cfg.https_force_secure_mode ? TLS1_2_VERSION : TLS1_VERSION);
 #elif defined SSL_OP_NO_TLSv1_1
 	SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1);
 #else
@@ -1192,9 +1428,6 @@ SSL_CTX *SSL_Webif_Init(void)
 			goto out_err;
 		}
 	}
-
-	if(!ctx)
-		goto out_err;
 
 	if(SSL_CTX_use_certificate_chain_file(ctx, path) <=0)
 		goto out_err;
@@ -1217,7 +1450,7 @@ out_err:
     // fix build "OpenSSL 1.1.0e  16 Feb 2017"
 	ERR_remove_state(0);
 #endif
-	SSL_CTX_free(ctx);
+	if(ctx) { SSL_CTX_free(ctx); }
 	return NULL;
 }
 #endif
