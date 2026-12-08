@@ -2074,6 +2074,12 @@ static inline const char *webif_encode_value(struct templatevars *vars, const ch
 	return (apicall == 2) ? json_encode(vars, val) : xml_encode(vars, val);
 }
 
+static char *webif_api_error(struct templatevars *vars, int8_t apicall, const char *msg)
+{
+	tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", webif_encode_value(vars, msg, apicall));
+	return tpl_getTpl(vars, (apicall == 2) ? "JSONERROR" : "APIERROR");
+}
+
 static void webif_append_cdata(struct templatevars *vars, const char *varname, const char *s)
 {
 	if(!s || !s[0]) { return; }
@@ -3822,8 +3828,7 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 		{
 			if(apicall)
 			{
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "user not exist");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "user not exist");
 			}
 			tpl_addMsg(vars, "User does not exist!");
 			return send_oscam_user_config(vars, params, 0);
@@ -3832,8 +3837,7 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 		{
 			if(apicall)
 			{
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "API is in readonly mode");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "API is in readonly mode");
 			}
 			webif_deny_readonly(vars);
 			return send_oscam_user_config(vars, params, 0);
@@ -3870,8 +3874,7 @@ static char *send_oscam_user_config_edit(struct templatevars *vars, struct uripa
 		{
 			if(apicall)
 			{
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "API is in readonly mode");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "API is in readonly mode");
 			}
 			webif_deny_readonly(vars);
 		}
@@ -7208,8 +7211,7 @@ static char *send_oscam_shutdown(struct templatevars * vars, FILE * f, struct ur
 		{
 			if(apicall)
 			{
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "webif readonly mode");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "webif readonly mode");
 			}
 			send_error(f, 403, "Forbidden", extraheader, "WebIf is in readonly mode.", 0);
 			return "1";
@@ -9415,8 +9417,7 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 	else if(strcmp(getParam(params, "part"), "serverconfig") == 0)
 	{
 		//Send Errormessage
-		tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "serverconfig not yet avail");
-		return tpl_getTpl(vars, "APIERROR");
+		return webif_api_error(vars, apicall, "serverconfig not yet avail");
 	}
 	else if(strcmp(getParam(params, "part"), "userconfig") == 0)
 	{
@@ -9424,8 +9425,7 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 				(strcmp(getParam(params, "action"), "Save As") == 0)) && cfg.http_readonly == 1)
 		{
 			//Send Errormessage
-			tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "API is in readonly mode");
-			return tpl_getTpl(vars, "APIERROR");
+			return webif_api_error(vars, apicall, "API is in readonly mode");
 		}
 		else
 		{
@@ -9433,8 +9433,7 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 			if(!account && strcmp(getParam(params, "action"), "Save"))
 			{
 				//Send Errormessage
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "user not exist");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "user not exist");
 			}
 			else
 			{
@@ -9457,22 +9456,19 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 				else
 				{
 					//Send Errormessage
-					tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "no cccam reader or disabled");
-					return tpl_getTpl(vars, "APIERROR");
+					return webif_api_error(vars, apicall, "no cccam reader or disabled");
 				}
 			}
 			else
 			{
 				//Send Errormessage
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "reader not exist");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "reader not exist");
 			}
 		}
 		else
 		{
 			//Send Errormessage
-			tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "no reader selected");
-			return tpl_getTpl(vars, "APIERROR");
+			return webif_api_error(vars, apicall, "no reader selected");
 		}
 	}
 	else if(strcmp(getParam(params, "part"), "ecmhistory") == 0)
@@ -9554,15 +9550,13 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 			else
 			{
 				//Send Errormessage
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "reader not exist");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "reader not exist");
 			}
 		}
 		else
 		{
 			//Send Errormessage
-			tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "no reader selected");
-			return tpl_getTpl(vars, "APIERROR");
+			return webif_api_error(vars, apicall, "no reader selected");
 		}
 	}
 #ifdef READER_VIDEOGUARD
@@ -9570,8 +9564,7 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 	{
 		if(cfg.http_readonly)
 		{
-			tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "API is in readonly mode");
-			return tpl_getTpl(vars, "APIERROR");
+			return webif_api_error(vars, apicall, "API is in readonly mode");
 		}
 		if(strcmp(getParam(params, "label"), ""))
 		{
@@ -9583,35 +9576,30 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 				size_t rawlen = cs_strlen(cmd_str);
 				if(rawlen == 0)
 				{
-					tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "Missing parameter 'cmd'!");
-					return tpl_getTpl(vars, "APIERROR");
+					return webif_api_error(vars, apicall, "Missing parameter 'cmd'!");
 				}
 				if((rawlen & 1) != 0)
 				{
-					tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "'cmd' has not been sent due to wrong value!");
-					return tpl_getTpl(vars, "APIERROR");
+					return webif_api_error(vars, apicall, "'cmd' has not been sent due to wrong value!");
 				}
 
 				CMD_PACKET *cmd_pack = NULL;
 				if(rawlen / 2 > sizeof(cmd_pack->cmd))
 				{
 					snprintf(api_msg, sizeof(api_msg), "Command would exceed %lu bytes!", (long unsigned int)sizeof(cmd_pack->cmd));
-					tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", api_msg);
-					return tpl_getTpl(vars, "APIERROR");
+					return webif_api_error(vars, apicall, api_msg);
 				}
 
 				struct s_client *cl = rdr->client;
 				if(!(rdr->enable == 1 && cl && cl->typ == 'r'))
 				{
-					snprintf(api_msg, sizeof(api_msg), "Reader '%s' is not suitable!", xml_encode(vars, rdr->label));
-					tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", api_msg);
-					return tpl_getTpl(vars, "APIERROR");
+					snprintf(api_msg, sizeof(api_msg), "Reader '%s' is not suitable!", rdr->label);
+					return webif_api_error(vars, apicall, api_msg);
 				}
 
 				if(!cs_malloc(&cmd_pack, sizeof(CMD_PACKET)))
 				{
-					tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "cs_malloc failed!");
-					return tpl_getTpl(vars, "APIERROR");
+					return webif_api_error(vars, apicall, "cs_malloc failed!");
 				}
 				struct s_client *webif_client = cur_client();
 				webif_client->grp = ~(group_t)0;  // access all readers
@@ -9623,8 +9611,7 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 				if(key_atob_l(cmd_str, cmd_pack->cmd, cmd_pack->cmdlen * 2))
 				{
 					NULLFREE(cmd_pack);
-					tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "'cmd' has not been sent due to wrong value!");
-					return tpl_getTpl(vars, "APIERROR");
+					return webif_api_error(vars, apicall, "'cmd' has not been sent due to wrong value!");
 				}
 
 				add_job(cl, ACTION_READER_SENDCMD, cmd_pack, sizeof(CMD_PACKET));
@@ -9634,15 +9621,13 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 			else
 			{
 				//Send Errormessage
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "no such reader");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "no such reader");
 			}
 		}
 		else
 		{
 			//Send Errormessage
-			tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "no reader selected");
-			return tpl_getTpl(vars, "APIERROR");
+			return webif_api_error(vars, apicall, "no reader selected");
 		}
 	}
 #endif
@@ -9657,21 +9642,18 @@ static char *send_oscam_api(struct templatevars * vars, FILE * f, struct uripara
 			}
 			else
 			{
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "webif readonly mode");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "webif readonly mode");
 			}
 		}
 		else
 		{
-			tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "missing parameter action");
-			return tpl_getTpl(vars, "APIERROR");
+			return webif_api_error(vars, apicall, "missing parameter action");
 		}
 
 	}
 	else
 	{
-		tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "part not found");
-		return tpl_getTpl(vars, "APIERROR");
+		return webif_api_error(vars, apicall, "part not found");
 	}
 }
 
@@ -9910,8 +9892,7 @@ static char *send_oscam_ghttp(struct templatevars * vars, struct uriparams * par
 		{
 			if(apicall)
 			{
-				tpl_addVar(vars, TPLADD, "APIERRORMESSAGE", "API is in readonly mode");
-				return tpl_getTpl(vars, "APIERROR");
+				return webif_api_error(vars, apicall, "API is in readonly mode");
 			}
 			webif_deny_readonly(vars);
 			return tpl_getTpl(vars, "PREAUTOCONF");
@@ -11059,7 +11040,14 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 				else if(pgidx == WEBIF_PAGE_GRAPH)
 					{ send_headers(f, 200, "OK", extraheader, "image/svg+xml", 0, cs_strlen(result), NULL, 0); }
 				else if(pgidx == WEBIF_PAGE_API_JSON)
-					{ send_headers(f, 200, "OK", extraheader, "text/javascript", 0, cs_strlen(result), NULL, 0); }
+				{
+					char *ct = "application/json";
+					if(strncmp(result, "<?xml", 5) == 0)
+						{ ct = "text/xml"; }
+					else if(webif_is_valid_jsonp_callback(getParam(&params, "callback")))
+						{ ct = "text/javascript"; }
+					send_headers(f, 200, "OK", extraheader, ct, 0, cs_strlen(result), NULL, 0);
+				}
 #ifdef WEBIF_WIKI
 				else if(pgidx == WEBIF_PAGE_WIKI || pgidx == WEBIF_PAGE_WIKI_STATUS)
 					{ send_headers(f, 200, "OK", extraheader, "application/json", 0, cs_strlen(result), NULL, 0); }
