@@ -1,6 +1,8 @@
 #ifndef OSCAM_CONFIG_H_
 #define OSCAM_CONFIG_H_
 
+#define DEFAULT_NICE 99
+
 char *get_config_filename(char *dest, size_t destlen, const char *filename);
 
 int32_t init_config(void);
