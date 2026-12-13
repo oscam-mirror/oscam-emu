@@ -4255,7 +4255,11 @@ int32_t cc_srv_connect(struct s_client *cl)
 	setsockopt(cl->udp_fd, SOL_SOCKET, SO_KEEPALIVE, (void *)&keep_alive, sizeof(keep_alive));
 
 	// Create checksum for "O" cccam
-	get_random_bytes(data, 12);
+	if(!get_secure_random_bytes(data, 12))
+	{
+		cs_log("cccam: failed to generate cryptographic connection challenge, closing connection");
+		return -1;
+	}
 	for(i = 0; i < 4; i++)
 	{
 		data[12 + i] = (data[i] + data[4 + i] + data[8 + i]) & 0xff;
