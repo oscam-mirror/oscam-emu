@@ -52,6 +52,8 @@
 #include "oscam-aes.h"
 #ifdef WITH_CARDREADER
 #include "reader-common.h"
+#include "csctapi/icc_async.h"
+#include "readers.h"
 #endif
 #ifdef WEBIF
 #include "oscam-net.h"
@@ -3183,6 +3185,7 @@ struct test_cs_done_data {
 static struct {
 	int done_calls;
 	int close_calls;
+	int do_reset_calls;
 	bool saw_data;
 	bool saw_null_csystem;
 	bool done_before_close;
@@ -3199,6 +3202,7 @@ static int32_t test_crdr_do_reset_stop(struct s_reader *reader, struct s_ATR *at
 	int32_t (*get_cs)(struct s_reader *, struct s_ATR *))
 {
 	(void)reader; (void)atr; (void)act; (void)get_cs;
+	test_crdr_obs.do_reset_calls++;
 	return -1;
 }
 
@@ -3237,6 +3241,7 @@ static bool test_crdr_setup(struct s_reader *rdr, const struct s_cardreader *crd
 	rdr->crdr = crdr;
 	rdr->csystem = cs;
 	rdr->csystem_active = true;
+	rdr->enable = 1;
 	rdr->card_status = status;
 	rdr->typ = typ;
 	rdr->caid = 0x0900;
@@ -3337,21 +3342,306 @@ static int run_cardreader_card_done_tests(void)
 		}
 
 		crdr_data_ok = !with_crdr_data || (cases[i].expect_crdr_data_freed ? (rdr.crdr_data == NULL) : (rdr.crdr_data != NULL));
+		int expect_reset_calls = (cases[i].op == TEST_OP_RESET) ? (cases[i].repeat ? 2 : 1) : 0;
 		if(test_crdr_obs.done_calls != (has_done ? 1 : 0) ||
 		   (has_done && (!test_crdr_obs.saw_data || !test_crdr_obs.saw_null_csystem || !test_crdr_obs.done_before_close)) ||
 		   test_crdr_obs.close_calls != cases[i].expect_close_calls ||
+		   test_crdr_obs.do_reset_calls != expect_reset_calls ||
 		   !crdr_data_ok ||
 		   rdr.csystem != NULL || rdr.csystem_active || rdr.csystem_data != NULL ||
 		   (cases[i].op == TEST_OP_EJECT && rdr.card_status != NO_CARD))
 		{
-			test_failf("%s: done=%d data=%d null_cs=%d before_close=%d close=%d crdr_data_ok=%d status=%d",
+			test_failf("%s: done=%d data=%d null_cs=%d before_close=%d close=%d reset=%d crdr_data_ok=%d status=%d",
 				cases[i].name, test_crdr_obs.done_calls, test_crdr_obs.saw_data,
 				test_crdr_obs.saw_null_csystem, test_crdr_obs.done_before_close,
-				test_crdr_obs.close_calls, crdr_data_ok, rdr.card_status);
+				test_crdr_obs.close_calls, test_crdr_obs.do_reset_calls, crdr_data_ok, rdr.card_status);
 			failures++;
 		}
 		NULLFREE(rdr.crdr_data);
 	}
+
+	return failures;
+}
+
+enum test_reset_action {
+	TEST_RESET_NONE,
+	TEST_RESET_DISABLE_ON_ACTIVATE,
+	TEST_RESET_KILL_ON_ACTIVATE,
+	TEST_RESET_EJECT_ON_ACTIVATE,
+	TEST_RESET_DISABLE_ON_ACTIVATE_OK,
+	TEST_RESET_EJECT_ON_ACTIVATE_OK,
+};
+
+static struct {
+	int activate_calls;
+	int get_status_calls;
+	int card_present;
+	enum test_reset_action action;
+} test_reset_obs;
+
+static int32_t test_reset_get_status(struct s_reader *UNUSED(reader), int *in)
+{
+	test_reset_obs.get_status_calls++;
+	*in = test_reset_obs.card_present;
+	return 0; /* csctapi OK */
+}
+
+static int32_t test_reset_activate(struct s_reader *reader, struct s_ATR *UNUSED(atr))
+{
+	test_reset_obs.activate_calls++;
+	switch(test_reset_obs.action)
+	{
+		case TEST_RESET_DISABLE_ON_ACTIVATE:
+			reader->enable = 0;
+			return 1; /* csctapi ERROR */
+		case TEST_RESET_KILL_ON_ACTIVATE:
+			if(reader->client) { reader->client->kill = 1; }
+			return 1; /* csctapi ERROR */
+		case TEST_RESET_EJECT_ON_ACTIVATE:
+			test_reset_obs.card_present = 0;
+			return 1; /* csctapi ERROR */
+		case TEST_RESET_DISABLE_ON_ACTIVATE_OK:
+			reader->enable = 0;
+			return 0; /* csctapi OK */
+		case TEST_RESET_EJECT_ON_ACTIVATE_OK:
+			test_reset_obs.card_present = 0;
+			return 0; /* csctapi OK */
+		case TEST_RESET_NONE:
+		default:
+			return 1; /* csctapi ERROR */
+	}
+}
+
+static const struct s_cardsystem test_reset_abort_cs = {
+	.desc = "mock-reset-abort",
+	.card_done = test_cs_card_done,
+};
+
+static int32_t test_reset_do_reset_ok_then_stop(struct s_reader *reader, struct s_ATR *atr,
+	int32_t (*act)(struct s_reader *, struct s_ATR *, uint16_t),
+	int32_t (*get_cs)(struct s_reader *, struct s_ATR *))
+{
+	(void)atr; (void)act; (void)get_cs;
+	struct test_cs_done_data *d = NULL;
+	if(!cs_malloc(&d, sizeof(*d))) { return -1; }
+	if(!cs_malloc(&d->nested, 16))
+	{
+		NULLFREE(d);
+		return -1;
+	}
+	reader->csystem = &test_reset_abort_cs;
+	reader->csystem_active = true;
+	reader->csystem_data = d;
+	reader->enable = 0;
+	return 1;
+}
+
+#ifdef READER_NAGRA
+static struct {
+	int activate_calls;
+	int fail_on_call;
+	bool saw_fast_reset_enabled;
+} test_nagra_tunnel_obs;
+
+static int32_t test_nagra_tunnel_card_write(struct s_reader *UNUSED(reader), const uint8_t *UNUSED(cmd),
+	uint8_t *rsp, uint16_t *lr, int32_t UNUSED(cmd_len))
+{
+	rsp[0] = 0x61;
+	rsp[1] = 0x10;
+	*lr = 2;
+	return 0; /* csctapi OK */
+}
+
+static int32_t test_nagra_tunnel_activate(struct s_reader *reader, struct s_ATR *UNUSED(atr))
+{
+	test_nagra_tunnel_obs.activate_calls++;
+	if(reader->ins7e11_fast_reset == 1)
+		{ test_nagra_tunnel_obs.saw_fast_reset_enabled = true; }
+	if(test_nagra_tunnel_obs.fail_on_call > 0 &&
+	   test_nagra_tunnel_obs.activate_calls == test_nagra_tunnel_obs.fail_on_call)
+		{ return 1; /* csctapi ERROR */ }
+	return 0; /* csctapi OK */
+}
+#endif
+
+static int run_cardreader_reset_cancel_tests(void)
+{
+	static const struct s_cardreader mock_crdr = {
+		.desc = "test-reset-cancel",
+		.skip_extra_atr_parsing = 1,
+		.get_status = test_reset_get_status,
+		.activate = test_reset_activate,
+	};
+	static const struct s_cardreader mock_crdr_no_status = {
+		.desc = "test-no-status",
+	};
+	static const struct s_cardreader mock_crdr_do_reset_stop = {
+		.desc = "test-do-reset-ok-stop",
+		.do_reset = test_reset_do_reset_ok_then_stop,
+	};
+	static const struct {
+		const char *name;
+		int8_t init_enable;
+		int8_t init_kill;
+		int init_card_present;
+		enum test_reset_action action;
+		int expect_activate_calls;
+		int8_t expect_status;
+		bool expect_last_cleared;
+	} cases[] = {
+		{ "disabled before reset",       0, 0, 1, TEST_RESET_NONE,                   0, UNKNOWN, false },
+		{ "killed before reset",         1, 1, 1, TEST_RESET_NONE,                   0, UNKNOWN, false },
+		{ "disabled during activate",    1, 0, 1, TEST_RESET_DISABLE_ON_ACTIVATE,    1, UNKNOWN, false },
+		{ "killed during activate",      1, 0, 1, TEST_RESET_KILL_ON_ACTIVATE,       1, UNKNOWN, false },
+		{ "ejected before activate",     1, 0, 0, TEST_RESET_NONE,                   0, NO_CARD, true  },
+		{ "ejected during activate",     1, 0, 1, TEST_RESET_EJECT_ON_ACTIVATE,      1, NO_CARD, true  },
+		{ "disabled after activate ok",  1, 0, 1, TEST_RESET_DISABLE_ON_ACTIVATE_OK, 1, UNKNOWN, false },
+		{ "ejected after activate ok",   1, 0, 1, TEST_RESET_EJECT_ON_ACTIVATE_OK,   1, NO_CARD, true  },
+	};
+	int failures = 0;
+	size_t i;
+
+	for(i = 0; i < ARRAY_SIZE(cases); i++)
+	{
+		struct s_reader rdr;
+		struct s_client cl;
+		memset(&test_reset_obs, 0, sizeof(test_reset_obs));
+		memset(&rdr, 0, sizeof(rdr));
+		memset(&cl, 0, sizeof(cl));
+
+		snprintf(rdr.label, sizeof(rdr.label), "test-reset");
+		rdr.crdr = &mock_crdr;
+		rdr.client = &cl;
+		rdr.enable = cases[i].init_enable;
+		rdr.card_status = CARD_NEED_INIT;
+		cl.kill = cases[i].init_kill;
+		cl.lastecm = 123;
+		cl.lastemm = 456;
+
+		test_reset_obs.card_present = cases[i].init_card_present;
+		test_reset_obs.action = cases[i].action;
+
+		cardreader_do_reset(&rdr);
+
+		bool last_ok = cases[i].expect_last_cleared
+			? (cl.lastecm == 0 && cl.lastemm == 0)
+			: (cl.lastecm == 123 && cl.lastemm == 456);
+		if(test_reset_obs.activate_calls != cases[i].expect_activate_calls ||
+		   rdr.card_status != cases[i].expect_status ||
+		   rdr.resetalways != 0 ||
+		   !last_ok)
+		{
+			test_failf("%s: activate=%d (exp %d) status=%d (exp %d) resetalways=%d last_ok=%d",
+				cases[i].name, test_reset_obs.activate_calls, cases[i].expect_activate_calls,
+				rdr.card_status, cases[i].expect_status, rdr.resetalways, last_ok);
+			failures++;
+		}
+	}
+
+	/* ICC_Async_GetStatus() guards NULL crdr and NULL get_status */
+	{
+		struct s_reader rdr;
+		int32_t card = 1;
+		memset(&rdr, 0, sizeof(rdr));
+		if(ICC_Async_GetStatus(&rdr, &card) == 0)
+		{
+			test_failf("ICC_Async_GetStatus(NULL crdr) succeeded");
+			failures++;
+		}
+		rdr.crdr = &mock_crdr_no_status;
+		if(ICC_Async_GetStatus(&rdr, &card) == 0)
+		{
+			test_failf("ICC_Async_GetStatus(NULL get_status) succeeded");
+			failures++;
+		}
+	}
+
+	/* cardreader_do_reset() cleans up csystem on early abort after do_reset returns ret > 0 */
+	{
+		struct s_reader rdr;
+		memset(&test_crdr_obs, 0, sizeof(test_crdr_obs));
+		memset(&rdr, 0, sizeof(rdr));
+		snprintf(rdr.label, sizeof(rdr.label), "test-abort-cleanup");
+		rdr.crdr = &mock_crdr_do_reset_stop;
+		rdr.enable = 1;
+		rdr.card_status = CARD_NEED_INIT;
+
+		cardreader_do_reset(&rdr);
+
+		if(test_crdr_obs.done_calls != 1 || !test_crdr_obs.saw_data || !test_crdr_obs.saw_null_csystem ||
+		   rdr.csystem != NULL || rdr.csystem_active || rdr.csystem_data != NULL ||
+		   rdr.card_status != UNKNOWN)
+		{
+			test_failf("abort after do_reset ok: done=%d data=%d null_cs=%d active=%d status=%d",
+				test_crdr_obs.done_calls, test_crdr_obs.saw_data, test_crdr_obs.saw_null_csystem,
+				rdr.csystem_active, rdr.card_status);
+			failures++;
+		}
+	}
+
+#ifdef READER_NAGRA
+	/* reader-nagra tunneled init must restore ins7e11_fast_reset & clear seca_nagra_card on activate error */
+	{
+		static const struct s_cardreader mock_nagra_crdr = {
+			.desc = "test-nagra-tunnel",
+			.activate = test_nagra_tunnel_activate,
+			.card_write = test_nagra_tunnel_card_write,
+		};
+		static const uint8_t tunnel_atr[ATR_MAX_SIZE] = {
+			0x3B, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 'p', 'p', 0x0A, 0x00, 0x00
+		};
+		static const struct {
+			const char *name;
+			int8_t init_fast_reset;
+			int fail_on_call;
+			int expect_activate_calls;
+			int8_t expect_fast_reset;
+			int8_t expect_seca_nagra;
+		} nagra_cases[] = {
+			{ "nagra tunnel fail 1st activate",  0, 1, 1, 0, 0 },
+			{ "nagra tunnel fail 2nd activate",  0, 2, 2, 0, 0 },
+			{ "nagra tunnel both activate ok",   0, 0, 2, 0, 2 },
+			{ "nagra tunnel preserve fast_reset", 1, 1, 1, 1, 0 },
+		};
+		for(i = 0; i < ARRAY_SIZE(nagra_cases); i++)
+		{
+			struct s_reader rdr;
+			ATR atr;
+			memset(&test_nagra_tunnel_obs, 0, sizeof(test_nagra_tunnel_obs));
+			memset(&rdr, 0, sizeof(rdr));
+			memset(&atr, 0, sizeof(atr));
+			snprintf(rdr.label, sizeof(rdr.label), "test-nagra");
+			rdr.typ = R_INTERNAL;
+			rdr.crdr = &mock_nagra_crdr;
+			rdr.detect_seca_nagra_tunneled_card = 1;
+			rdr.ins7e11_fast_reset = nagra_cases[i].init_fast_reset;
+			test_nagra_tunnel_obs.fail_on_call = nagra_cases[i].fail_on_call;
+
+			if(ATR_InitFromArray(&atr, tunnel_atr, 12) != ATR_OK)
+			{
+				test_failf("%s: ATR_InitFromArray failed", nagra_cases[i].name);
+				failures++;
+				continue;
+			}
+			(void)reader_nagra.card_init(&rdr, &atr);
+			NULLFREE(rdr.csystem_data);
+
+			if(test_nagra_tunnel_obs.activate_calls != nagra_cases[i].expect_activate_calls ||
+			   !test_nagra_tunnel_obs.saw_fast_reset_enabled ||
+			   rdr.ins7e11_fast_reset != nagra_cases[i].expect_fast_reset ||
+			   rdr.seca_nagra_card != nagra_cases[i].expect_seca_nagra)
+			{
+				test_failf("%s: calls=%d (exp %d) saw_fr=%d fr=%d (exp %d) sn=%d (exp %d)",
+					nagra_cases[i].name,
+					test_nagra_tunnel_obs.activate_calls, nagra_cases[i].expect_activate_calls,
+					test_nagra_tunnel_obs.saw_fast_reset_enabled,
+					rdr.ins7e11_fast_reset, nagra_cases[i].expect_fast_reset,
+					rdr.seca_nagra_card, nagra_cases[i].expect_seca_nagra);
+				failures++;
+			}
+		}
+	}
+#endif
 
 	return failures;
 }
@@ -4139,6 +4429,7 @@ int run_all_tests(void)
 	failures += run_suite("core: reader cleanup sync",     run_reader_cleanup_sync_tests);
 #ifdef WITH_CARDREADER
 	failures += run_suite("reader: card_done lifecycle",   run_cardreader_card_done_tests);
+	failures += run_suite("reader: reset cancel & eject",  run_cardreader_reset_cancel_tests);
 #endif
 	failures += run_suite("emm: cross-reader cache dispatch", run_emm_cache_dispatch_tests);
 #ifdef MODULE_NEWCAMD
