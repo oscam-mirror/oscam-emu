@@ -45,6 +45,9 @@
 #include "cscrypt/rc6.h"
 #include "cscrypt/bn.h"
 #include "oscam-aes.h"
+#ifdef WITH_CARDREADER
+#include "reader-common.h"
+#endif
 #ifdef WEBIF
 #include "oscam-net.h"
 #include "module-webif-lib.h"
@@ -2867,6 +2870,188 @@ static int run_webif_http_tests(void)
 }
 #endif /* WEBIF */
 
+#ifdef WITH_CARDREADER
+struct test_cs_done_data {
+	void *nested;
+};
+
+static struct {
+	int done_calls;
+	int close_calls;
+	bool saw_data;
+	bool saw_null_csystem;
+	bool done_before_close;
+} test_crdr_obs;
+
+static int32_t test_crdr_get_status_ejected(struct s_reader *UNUSED(reader), int *in)
+{
+	*in = 0;
+	return 0;
+}
+
+static int32_t test_crdr_do_reset_stop(struct s_reader *reader, struct s_ATR *atr,
+	int32_t (*act)(struct s_reader *, struct s_ATR *, uint16_t),
+	int32_t (*get_cs)(struct s_reader *, struct s_ATR *))
+{
+	(void)reader; (void)atr; (void)act; (void)get_cs;
+	return -1;
+}
+
+static int32_t test_crdr_close_ok(struct s_reader *UNUSED(reader))
+{
+	test_crdr_obs.close_calls++;
+	return 0; /* csctapi OK */
+}
+
+static int32_t test_crdr_close_err(struct s_reader *UNUSED(reader))
+{
+	test_crdr_obs.close_calls++;
+	return 1; /* csctapi ERROR */
+}
+
+static void test_cs_card_done(struct s_reader *reader)
+{
+	struct test_cs_done_data *d = reader->csystem_data;
+	test_crdr_obs.done_calls++;
+	test_crdr_obs.done_before_close = (test_crdr_obs.close_calls == 0);
+	test_crdr_obs.saw_null_csystem = (reader->csystem == NULL && !reader->csystem_active);
+	if(d)
+	{
+		test_crdr_obs.saw_data = (d->nested != NULL);
+		NULLFREE(d->nested);
+	}
+}
+
+static bool test_crdr_setup(struct s_reader *rdr, const struct s_cardreader *crdr,
+	const struct s_cardsystem *cs, int8_t status, int32_t typ, bool with_crdr_data)
+{
+	struct test_cs_done_data *d = NULL;
+	memset(&test_crdr_obs, 0, sizeof(test_crdr_obs));
+	memset(rdr, 0, sizeof(*rdr));
+	snprintf(rdr->label, sizeof(rdr->label), "test-crdr");
+	rdr->crdr = crdr;
+	rdr->csystem = cs;
+	rdr->csystem_active = true;
+	rdr->card_status = status;
+	rdr->typ = typ;
+	rdr->caid = 0x0900;
+	if(!cs_malloc(&d, sizeof(*d))) { return false; }
+	if(cs && cs->card_done && !cs_malloc(&d->nested, 32))
+	{
+		NULLFREE(d);
+		return false;
+	}
+	if(with_crdr_data && !cs_malloc(&rdr->crdr_data, 16))
+	{
+		NULLFREE(d->nested);
+		NULLFREE(d);
+		return false;
+	}
+	rdr->csystem_data = d;
+	return true;
+}
+
+enum test_crdr_op {
+	TEST_OP_EJECT,
+	TEST_OP_RESET,
+	TEST_OP_CLOSE,
+};
+
+static int run_cardreader_card_done_tests(void)
+{
+	static const struct s_cardreader mock_crdr_ok = {
+		.desc = "test-crdr",
+		.get_status = test_crdr_get_status_ejected,
+		.do_reset = test_crdr_do_reset_stop,
+		.close = test_crdr_close_ok,
+	};
+	static const struct s_cardreader mock_crdr_close_err = {
+		.desc = "test-crdr-err",
+		.close = test_crdr_close_err,
+	};
+	static const struct s_cardsystem mock_cs_with_done = {
+		.desc = "mock-with-done",
+		.card_done = test_cs_card_done,
+	};
+	static const struct s_cardsystem mock_cs_no_done = {
+		.desc = "mock-no-done",
+		.card_done = NULL,
+	};
+	static const struct {
+		const char *name;
+		enum test_crdr_op op;
+		const struct s_cardreader *crdr;
+		const struct s_cardsystem *cs;
+		int8_t init_status;
+		int32_t typ;
+		bool repeat;
+		int expect_close_calls;
+		bool expect_crdr_data_freed;
+	} cases[] = {
+		{ "eject(CARD_INSERTED)",    TEST_OP_EJECT, &mock_crdr_ok,        &mock_cs_with_done, CARD_INSERTED,  0,        true,  0, false },
+		{ "eject(CARD_NEED_INIT)",   TEST_OP_EJECT, &mock_crdr_ok,        &mock_cs_with_done, CARD_NEED_INIT, 0,        false, 0, false },
+		{ "reset",                   TEST_OP_RESET, &mock_crdr_ok,        &mock_cs_with_done, CARD_INSERTED,  0,        true,  0, false },
+		{ "close",                   TEST_OP_CLOSE, &mock_crdr_ok,        &mock_cs_with_done, CARD_INSERTED,  0,        true,  2, true  },
+		{ "close(crdr err)",         TEST_OP_CLOSE, &mock_crdr_close_err, &mock_cs_with_done, CARD_INSERTED,  0,        false, 1, false },
+		{ "close(R_SC8in1)",         TEST_OP_CLOSE, &mock_crdr_ok,        &mock_cs_with_done, CARD_INSERTED,  R_SC8in1, false, 1, false },
+		{ "close(NULL crdr)",        TEST_OP_CLOSE, NULL,                 &mock_cs_with_done, CARD_INSERTED,  0,        false, 0, false },
+		{ "eject(no card_done)",     TEST_OP_EJECT, &mock_crdr_ok,        &mock_cs_no_done,   CARD_INSERTED,  0,        false, 0, false },
+		{ "reset(no card_done)",     TEST_OP_RESET, &mock_crdr_ok,        &mock_cs_no_done,   CARD_INSERTED,  0,        false, 0, false },
+		{ "close(no card_done)",     TEST_OP_CLOSE, &mock_crdr_ok,        &mock_cs_no_done,   CARD_INSERTED,  0,        false, 1, true  },
+	};
+	int failures = 0;
+	size_t i;
+
+	for(i = 0; i < ARRAY_SIZE(cases); i++)
+	{
+		struct s_reader rdr;
+		bool has_done = (cases[i].cs->card_done != NULL);
+		bool with_crdr_data = (cases[i].op == TEST_OP_CLOSE);
+		bool crdr_data_ok;
+		if(!test_crdr_setup(&rdr, cases[i].crdr, cases[i].cs, cases[i].init_status, cases[i].typ, with_crdr_data))
+		{
+			test_failf("%s: fixture allocation failed", cases[i].name);
+			failures++;
+			continue;
+		}
+
+		switch(cases[i].op)
+		{
+			case TEST_OP_EJECT:
+				(void)cardreader_do_checkhealth(&rdr);
+				if(cases[i].repeat) { (void)cardreader_do_checkhealth(&rdr); }
+				break;
+			case TEST_OP_RESET:
+				cardreader_do_reset(&rdr);
+				if(cases[i].repeat) { cardreader_do_reset(&rdr); }
+				break;
+			case TEST_OP_CLOSE:
+				cardreader_close(&rdr);
+				if(cases[i].repeat) { cardreader_close(&rdr); }
+				break;
+		}
+
+		crdr_data_ok = !with_crdr_data || (cases[i].expect_crdr_data_freed ? (rdr.crdr_data == NULL) : (rdr.crdr_data != NULL));
+		if(test_crdr_obs.done_calls != (has_done ? 1 : 0) ||
+		   (has_done && (!test_crdr_obs.saw_data || !test_crdr_obs.saw_null_csystem || !test_crdr_obs.done_before_close)) ||
+		   test_crdr_obs.close_calls != cases[i].expect_close_calls ||
+		   !crdr_data_ok ||
+		   rdr.csystem != NULL || rdr.csystem_active || rdr.csystem_data != NULL ||
+		   (cases[i].op == TEST_OP_EJECT && rdr.card_status != NO_CARD))
+		{
+			test_failf("%s: done=%d data=%d null_cs=%d before_close=%d close=%d crdr_data_ok=%d status=%d",
+				cases[i].name, test_crdr_obs.done_calls, test_crdr_obs.saw_data,
+				test_crdr_obs.saw_null_csystem, test_crdr_obs.done_before_close,
+				test_crdr_obs.close_calls, crdr_data_ok, rdr.card_status);
+			failures++;
+		}
+		NULLFREE(rdr.crdr_data);
+	}
+
+	return failures;
+}
+#endif
+
 /* ========================================================================= */
 /*  Entry point                                                              */
 /* ========================================================================= */
@@ -2885,6 +3070,9 @@ int run_all_tests(void)
 	failures += run_suite("core: cache lookup metadata",   run_cache_tests);
 	failures += run_suite("core: CS_MUTEX_LOCK rwlock",    run_rwlock_tests);
 	failures += run_suite("core: reader cleanup sync",     run_reader_cleanup_sync_tests);
+#ifdef WITH_CARDREADER
+	failures += run_suite("reader: card_done lifecycle",   run_cardreader_card_done_tests);
+#endif
 
 	failures += run_suite("crypto: MD5 & MD5-crypt",       run_md5_tests);
 #ifdef TEST_HAS_SHA1

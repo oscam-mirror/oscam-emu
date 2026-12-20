@@ -523,7 +523,6 @@ static int32_t Sci_Close(struct s_reader *reader)
 	Sci_Deactivate(reader);
 	IO_Serial_Close(reader);
 	NULLFREE(reader->crdr_data); //clearing allocated module mem
-	NULLFREE(reader->csystem_data); //clearing allocated card system mem
 	cs_sleepms(150); // some stb's needs small extra time even after close procedure seems to be ok.
 	reader->handle_nr = 0;
 	return OK;

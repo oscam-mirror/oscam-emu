@@ -641,7 +641,6 @@ int32_t ICC_Async_Close(struct s_reader *reader)
 	if(reader->typ != R_SC8in1)
 	{
 		NULLFREE(reader->crdr_data);
-		NULLFREE(reader->csystem_data);
 	}
 	rdr_log_dbg(reader, D_IFD, "Device %s successfully closed", reader->device);
 	return OK;

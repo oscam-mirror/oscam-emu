@@ -1963,7 +1963,6 @@ static int32_t SR_Close(struct s_reader *reader)
 			   resources and the USB handle are reclaimed once late completions arrive. */
 			rdr_log(reader, "WARNING: SR: %d USB transfer(s) still pending after close; deferring USB handle and buffer reclamation", pending);
 			reader->crdr_data = NULL;
-			NULLFREE(reader->csystem_data);
 			reader->handle_nr = 0;
 			if(start_thread("sr_deferred_close", sr_deferred_close_thread, (void *)crdr_data, NULL, 1, 0))
 			{
@@ -1986,7 +1985,6 @@ static int32_t SR_Close(struct s_reader *reader)
 			return OK;
 		}
 		reader->crdr_data = NULL;
-		NULLFREE(reader->csystem_data); //clearing allocated mem
 		cs_writelock(__func__, &sr_lock);
 		sr_destroy_resources_locked(crdr_data);
 		sr_reap_deferred_locked();
