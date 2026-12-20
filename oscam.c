@@ -1492,6 +1492,8 @@ static void *reader_check(void)
 			if(!cl->thread_active)
 				{ client_check_status(cl); }
 		}
+		uint64_t *restart_ids = NULL;
+		int32_t restart_count = 0, restart_cap = 0;
 		cs_readlock(__func__, &readerlist_lock);
 		for(rdr = first_active_reader; rdr; rdr = rdr->next)
 		{
@@ -1499,12 +1501,37 @@ static void *reader_check(void)
 			{
 				cl = rdr->client;
 				if(!cl || cl->kill)
-					{ restart_cardreader(rdr, 0); }
+				{
+					uint64_t rid = reader_cleanup_get_id(rdr);
+					if(rid)
+					{
+						if(restart_count == restart_cap)
+						{
+							int32_t new_cap = restart_cap ? restart_cap * 2 : 8;
+							uint64_t *tmp = realloc(restart_ids, (size_t)new_cap * sizeof(*tmp));
+							if(tmp)
+							{
+								restart_ids = tmp;
+								restart_cap = new_cap;
+							}
+						}
+						if(restart_count < restart_cap)
+						{
+							restart_ids[restart_count++] = rid;
+						}
+					}
+				}
 				else if(!cl->thread_active)
 					{ client_check_status(cl); }
 			}
 		}
 		cs_readunlock(__func__, &readerlist_lock);
+		int32_t i;
+		for(i = 0; i < restart_count; i++)
+		{
+			restart_cardreader_by_id(restart_ids[i]);
+		}
+		NULLFREE(restart_ids);
 		sleepms_on_cond(__func__, &reader_check_sleep_cond_mutex, &reader_check_sleep_cond, 1000);
 	}
 	return NULL;
