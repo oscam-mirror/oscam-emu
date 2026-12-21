@@ -939,6 +939,52 @@ static int run_cache_tests(void)
 /*  Concurrency primitives (CS_MUTEX_LOCK rwlock)                            */
 /* ========================================================================= */
 
+/* Atomic test counters and handoff flags with POSIX mutex fallback for old GCC. */
+#if defined(__ATOMIC_SEQ_CST)
+static int32_t test_shared_load(const int32_t *value)
+{
+	return __atomic_load_n(value, __ATOMIC_SEQ_CST);
+}
+
+static void test_shared_store(int32_t *value, int32_t new_value)
+{
+	__atomic_store_n(value, new_value, __ATOMIC_SEQ_CST);
+}
+
+static int32_t test_shared_add(int32_t *value, int32_t delta)
+{
+	return __atomic_add_fetch(value, delta, __ATOMIC_SEQ_CST);
+}
+#else
+static pthread_mutex_t test_shared_state_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int32_t test_shared_load(const int32_t *value)
+{
+	int32_t result;
+	SAFE_MUTEX_LOCK_NOLOG(&test_shared_state_mutex);
+	result = *value;
+	SAFE_MUTEX_UNLOCK_NOLOG(&test_shared_state_mutex);
+	return result;
+}
+
+static void test_shared_store(int32_t *value, int32_t new_value)
+{
+	SAFE_MUTEX_LOCK_NOLOG(&test_shared_state_mutex);
+	*value = new_value;
+	SAFE_MUTEX_UNLOCK_NOLOG(&test_shared_state_mutex);
+}
+
+static int32_t test_shared_add(int32_t *value, int32_t delta)
+{
+	int32_t result;
+	SAFE_MUTEX_LOCK_NOLOG(&test_shared_state_mutex);
+	*value += delta;
+	result = *value;
+	SAFE_MUTEX_UNLOCK_NOLOG(&test_shared_state_mutex);
+	return result;
+}
+#endif
+
 struct rwlock_test_ctx
 {
 	CS_MUTEX_LOCK lock;
@@ -956,13 +1002,13 @@ static void *rwlock_test_reader(void *arg)
 	for(i = 0; i < 400; i++)
 	{
 		cs_readlock(__func__, &ctx->lock);
-		__atomic_fetch_add(&ctx->active_readers, 1, __ATOMIC_SEQ_CST);
-		if(__atomic_load_n(&ctx->active_writers, __ATOMIC_SEQ_CST) != 0)
-			{ __atomic_fetch_add(&ctx->violations, 1, __ATOMIC_SEQ_CST); }
+		test_shared_add(&ctx->active_readers, 1);
+		if(test_shared_load(&ctx->active_writers) != 0)
+			{ test_shared_add(&ctx->violations, 1); }
 		if(ctx->shared_a != ctx->shared_b)
-			{ __atomic_fetch_add(&ctx->violations, 1, __ATOMIC_SEQ_CST); }
+			{ test_shared_add(&ctx->violations, 1); }
 		sched_yield();
-		__atomic_fetch_sub(&ctx->active_readers, 1, __ATOMIC_SEQ_CST);
+		test_shared_add(&ctx->active_readers, -1);
 		cs_readunlock(__func__, &ctx->lock);
 	}
 	return NULL;
@@ -977,18 +1023,18 @@ static void *rwlock_test_writer(void *arg)
 		if(i & 1) { cs_writelock_nolog(__func__, &ctx->lock); }
 		else      { cs_writelock(__func__, &ctx->lock); }
 
-		int32_t w = __atomic_add_fetch(&ctx->active_writers, 1, __ATOMIC_SEQ_CST);
-		int32_t r = __atomic_load_n(&ctx->active_readers, __ATOMIC_SEQ_CST);
+		int32_t w = test_shared_add(&ctx->active_writers, 1);
+		int32_t r = test_shared_load(&ctx->active_readers);
 		if(w != 1 || r != 0)
-			{ __atomic_fetch_add(&ctx->violations, 1, __ATOMIC_SEQ_CST); }
+			{ test_shared_add(&ctx->violations, 1); }
 
 		ctx->shared_a++;
 		sched_yield();
 		ctx->shared_b++;
 		if(ctx->shared_a != ctx->shared_b)
-			{ __atomic_fetch_add(&ctx->violations, 1, __ATOMIC_SEQ_CST); }
+			{ test_shared_add(&ctx->violations, 1); }
 
-		__atomic_fetch_sub(&ctx->active_writers, 1, __ATOMIC_SEQ_CST);
+		test_shared_add(&ctx->active_writers, -1);
 		if(i & 1) { cs_writeunlock_nolog(__func__, &ctx->lock); }
 		else      { cs_writeunlock(__func__, &ctx->lock); }
 	}
@@ -1054,10 +1100,10 @@ static int run_rwlock_tests(void)
 struct reader_cleanup_test_ctx {
 	struct s_reader rdr;
 	struct s_client cl;
-	int teardown_finished;
-	int turn_order;
-	int *turn_counter;
-	int *abort_wait;
+	int32_t teardown_finished;
+	int32_t turn_order;
+	int32_t *turn_counter;
+	int32_t *abort_wait;
 };
 
 static void *reader_cleanup_test_worker(void *arg)
@@ -1066,8 +1112,8 @@ static void *reader_cleanup_test_worker(void *arg)
 	int i;
 	if(ctx->turn_counter)
 	{
-		while(__atomic_load_n(ctx->turn_counter, __ATOMIC_ACQUIRE) < ctx->turn_order &&
-		      !(ctx->abort_wait && __atomic_load_n(ctx->abort_wait, __ATOMIC_ACQUIRE)))
+		while(test_shared_load(ctx->turn_counter) < ctx->turn_order &&
+		      !(ctx->abort_wait && test_shared_load(ctx->abort_wait)))
 		{
 			sched_yield();
 		}
@@ -1079,11 +1125,11 @@ static void *reader_cleanup_test_worker(void *arg)
 			sched_yield();
 		}
 	}
-	__atomic_store_n(&ctx->teardown_finished, 1, __ATOMIC_RELEASE);
+	test_shared_store(&ctx->teardown_finished, 1);
 	reader_cleanup_done(&ctx->rdr, &ctx->cl);
 	if(ctx->turn_counter)
 	{
-		__atomic_add_fetch(ctx->turn_counter, 1, __ATOMIC_RELEASE);
+		test_shared_add(ctx->turn_counter, 1);
 	}
 	return NULL;
 }
@@ -1173,10 +1219,10 @@ static int run_reader_cleanup_sync_tests(void)
 	{
 		if(!thread_ok[i]) { continue; }
 		bool ok = reader_cleanup_wait(&ctx[i].rdr, &ctx[i].cl, 2000);
-		int finished = __atomic_load_n(&ctx[i].teardown_finished, __ATOMIC_ACQUIRE);
+		int32_t finished = test_shared_load(&ctx[i].teardown_finished);
 		if(!ok || finished != 1 || ctx[i].rdr.client != NULL)
 		{
-			test_failf("worker %d handoff failed: wait=%d teardown_finished=%d client=%p",
+			test_failf("worker %d handoff failed: wait=%d teardown_finished=%" PRId32 " client=%p",
 				i, ok, finished, (void *)ctx[i].rdr.client);
 			failures++;
 		}
@@ -1378,9 +1424,9 @@ static int run_reader_cleanup_sync_tests(void)
 				bool bdone[4] = { false, false, false, false };
 				pthread_t bthreads[4];
 				bool bthread_ok[4] = { false, false, false, false };
-				static const int order[4] = { 3, 1, 2, 0 };
-				int turn = 0;
-				int abort_wait = 0;
+				static const int32_t order[4] = { 3, 1, 2, 0 };
+				int32_t turn = 0;
+				int32_t abort_wait = 0;
 				memset(bctx, 0, sizeof(bctx));
 
 				for(i = 0; i < 4; i++)
@@ -1392,7 +1438,7 @@ static int run_reader_cleanup_sync_tests(void)
 					bcls[i] = &bctx[i].cl;
 					if(!reader_cleanup_register(brdrs[i], bcls[i]))
 					{
-						__atomic_store_n(&abort_wait, 1, __ATOMIC_RELEASE);
+						test_shared_store(&abort_wait, 1);
 						test_failf("batch register worker %d failed", i);
 						failures++;
 						continue;
@@ -1403,7 +1449,7 @@ static int run_reader_cleanup_sync_tests(void)
 					}
 					else
 					{
-						__atomic_store_n(&abort_wait, 1, __ATOMIC_RELEASE);
+						test_shared_store(&abort_wait, 1);
 						reader_cleanup_done(brdrs[i], bcls[i]);
 						test_failf("pthread_create batch worker %d failed", i);
 						failures++;
@@ -1415,17 +1461,17 @@ static int run_reader_cleanup_sync_tests(void)
 				bool batch_ok = reader_cleanup_wait_batch(brdrs, bcls, bdone, 4, &bdeadline);
 				if(!batch_ok)
 				{
-					__atomic_store_n(&abort_wait, 1, __ATOMIC_RELEASE);
+					test_shared_store(&abort_wait, 1);
 					test_failf("reader_cleanup_wait_batch timed out on out-of-order workers");
 					failures++;
 				}
 				for(i = 0; i < 4; i++)
 				{
 					if(!bthread_ok[i]) { continue; }
-					int finished = __atomic_load_n(&bctx[i].teardown_finished, __ATOMIC_ACQUIRE);
+					int32_t finished = test_shared_load(&bctx[i].teardown_finished);
 					if(!bdone[i] || finished != 1 || reader_cleanup_owner(brdrs[i]) != NULL || brdrs[i]->client != NULL)
 					{
-						test_failf("batch worker %d incomplete: done=%d finished=%d owner=%p",
+						test_failf("batch worker %d incomplete: done=%d finished=%" PRId32 " owner=%p",
 							i, bdone[i], finished, (void *)reader_cleanup_owner(brdrs[i]));
 						failures++;
 					}

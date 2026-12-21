@@ -51,9 +51,26 @@ struct sc8in1_data
 	pthread_mutex_t lifecycle_mutex;
 	struct s_sc8in1_display *display;
 	CS_MUTEX_LOCK sc8in1_display_lock;
+	pthread_mutex_t display_running_mutex;
 	unsigned char display_running;
 	pthread_t display_thread;
 };
+
+static unsigned char sc8in1_display_is_running(struct sc8in1_data *crdr_data)
+{
+	unsigned char running;
+	SAFE_MUTEX_LOCK(&crdr_data->display_running_mutex);
+	running = crdr_data->display_running;
+	SAFE_MUTEX_UNLOCK(&crdr_data->display_running_mutex);
+	return running;
+}
+
+static void sc8in1_set_display_running(struct sc8in1_data *crdr_data, unsigned char running)
+{
+	SAFE_MUTEX_LOCK(&crdr_data->display_running_mutex);
+	crdr_data->display_running = running;
+	SAFE_MUTEX_UNLOCK(&crdr_data->display_running_mutex);
+}
 
 #ifdef WITH_DEBUG
 static int32_t Sc8in1_DebugSignals(struct s_reader *reader, uint16_t slot, const char *extra)
@@ -570,7 +587,7 @@ static void *mcr_update_display_thread(void *param)
 
 	set_thread_name(__func__);
 
-	while(__atomic_load_n(&crdr_data->display_running, __ATOMIC_ACQUIRE))
+	while(sc8in1_display_is_running(crdr_data))
 	{
 		uint16_t display_sleep = DEFAULT_SLEEP_TIME;
 
@@ -594,21 +611,21 @@ static void *mcr_update_display_thread(void *param)
 
 			// display the next character
 			cs_writelock(__func__, &crdr_data->sc8in1_lock);
-			if(__atomic_load_n(&crdr_data->display_running, __ATOMIC_ACQUIRE))
+			if(sc8in1_display_is_running(crdr_data))
 			{
 				if(crdr_data->display->blocking)
 				{
 					uint16_t i = 0;
 					for(i = 0; i < crdr_data->display->text_length; i++)
 					{
-						if(!__atomic_load_n(&crdr_data->display_running, __ATOMIC_ACQUIRE))
+						if(!sc8in1_display_is_running(crdr_data))
 							{ break; }
 						if(mcrWriteDisplayAscii(crdr_data->current_reader,
 												crdr_data->display->text[++crdr_data->display->last_char - 1], 0xFF))
 						{
 							rdr_log(reader, "SC8in1: Error in mcr_update_display_thread write");
 						}
-						if(!__atomic_load_n(&crdr_data->display_running, __ATOMIC_ACQUIRE))
+						if(!sc8in1_display_is_running(crdr_data))
 							{ break; }
 						cs_sleepms(display_sleep);
 					}
@@ -639,7 +656,7 @@ static void *mcr_update_display_thread(void *param)
 		{
 			cs_writeunlock(__func__, &crdr_data->sc8in1_display_lock);
 		}
-		if(__atomic_load_n(&crdr_data->display_running, __ATOMIC_ACQUIRE))
+		if(sc8in1_display_is_running(crdr_data))
 			{ cs_sleepms(display_sleep); }
 	}
 	pthread_exit(NULL);
@@ -837,11 +854,11 @@ static int32_t Sc8in1_Init(struct s_reader *reader)
 			}
 
 			// Start display thread
-			__atomic_store_n(&crdr_data->display_running, 1, __ATOMIC_RELEASE);
+			sc8in1_set_display_running(crdr_data, 1);
 
 			if(start_thread("mcr_update_display", mcr_update_display_thread, (void *)(reader), &crdr_data->display_thread, 0, 1))
 			{
-				__atomic_store_n(&crdr_data->display_running, 0, __ATOMIC_RELEASE);
+				sc8in1_set_display_running(crdr_data, 0);
 			}
 		}
 	}
@@ -1029,11 +1046,11 @@ static int32_t Sc8in1_Close(struct s_reader *reader)
 	}
 	else
 	{
-		if(crdr_data->mcr_type && __atomic_load_n(&crdr_data->display_running, __ATOMIC_ACQUIRE))
+		if(crdr_data->mcr_type && sc8in1_display_is_running(crdr_data))
 		{
 			// Stop display thread once while holding lifecycle_mutex, releasing sc8in1_lock
 			// across pthread_join() so mcr_update_display_thread() never blocks on sc8in1_lock.
-			__atomic_store_n(&crdr_data->display_running, 0, __ATOMIC_RELEASE);
+			sc8in1_set_display_running(crdr_data, 0);
 			pthread_t display_thread = crdr_data->display_thread;
 			cs_writeunlock(__func__, &crdr_data->sc8in1_lock);
 			SAFE_THREAD_JOIN(display_thread, NULL);
@@ -1142,6 +1159,7 @@ static int32_t Sc8in1_InitLocks(struct s_reader *reader)
 				{ snprintf(buff2, 128, "display_sc8in1_lock_%.64s", reader->device); }
 			cs_lock_create(__func__, &crdr_data->sc8in1_lock, ESTR(buff), 40000);
 			cs_lock_create(__func__, &crdr_data->sc8in1_display_lock, ESTR(buff2), 10000);
+			SAFE_MUTEX_INIT(&crdr_data->display_running_mutex, NULL);
 			SAFE_MUTEX_INIT(&crdr_data->lifecycle_mutex, NULL);
 		}
 		else

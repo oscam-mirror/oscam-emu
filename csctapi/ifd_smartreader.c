@@ -1353,6 +1353,15 @@ static void EnableSmartReader(struct s_reader *reader, uint32_t baud_temp2, int3
 }
 
 
+static int32_t smartreader_is_running(struct sr_data *crdr_data)
+{
+	int32_t running;
+	SAFE_MUTEX_LOCK(&crdr_data->g_usb_mutex);
+	running = crdr_data->running;
+	SAFE_MUTEX_UNLOCK(&crdr_data->g_usb_mutex);
+	return running;
+}
+
 static void *ReaderThread(void *p)
 {
 	struct s_reader *reader;
@@ -1406,7 +1415,7 @@ static void *ReaderThread(void *p)
 		}
 	}
 
-	while(__atomic_load_n(&crdr_data->running, __ATOMIC_ACQUIRE))
+	while(smartreader_is_running(crdr_data))
 	{
 		struct timeval tv = { 0, 100000 };
 		ret = libusb_handle_events_timeout(NULL, &tv);
@@ -1414,7 +1423,7 @@ static void *ReaderThread(void *p)
 			{ rdr_log(reader, "libusb_handle_events returned with %d", ret); }
 
 		SAFE_MUTEX_LOCK(&crdr_data->g_usb_mutex);
-		if(!crdr_data->poll && __atomic_load_n(&crdr_data->running, __ATOMIC_ACQUIRE))
+		if(!crdr_data->poll && crdr_data->running)
 		{
 			struct timespec timeout;
 			add_ms_to_timespec(&timeout, 2000);
@@ -1639,7 +1648,7 @@ static int32_t SR_Init(struct s_reader *reader)
 	crdr_data->modem_status = 0 ;
 	cs_strncpy(crdr_data->label, reader->label, sizeof(crdr_data->label));
 	crdr_data->closing = 0;
-	__atomic_store_n(&crdr_data->running, 1, __ATOMIC_RELEASE);
+	crdr_data->running = 1;
 	crdr_data->pending_transfers = 0;
 	memset(crdr_data->transfer_active, 0, sizeof(crdr_data->transfer_active));
 	crdr_data->rt_started = 0;
@@ -1652,7 +1661,7 @@ static int32_t SR_Init(struct s_reader *reader)
 	if(ret)
 	{
 		cs_writelock(__func__, &sr_lock);
-		__atomic_store_n(&crdr_data->running, 0, __ATOMIC_RELEASE);
+		crdr_data->running = 0;
 		libusb_release_interface(crdr_data->usb_dev_handle, crdr_data->interface);
 		libusb_close(crdr_data->usb_dev_handle);
 		crdr_data->usb_dev_handle = NULL;
@@ -1939,9 +1948,11 @@ static int32_t SR_Close(struct s_reader *reader)
 {
 	struct sr_data *crdr_data = reader->crdr_data;
 	if(!crdr_data) { return OK; }
-	__atomic_store_n(&crdr_data->running, 0, __ATOMIC_RELEASE);
 	if(crdr_data->usb_dev_handle)
 	{
+		SAFE_MUTEX_LOCK(&crdr_data->g_usb_mutex);
+		crdr_data->running = 0;
+		SAFE_MUTEX_UNLOCK(&crdr_data->g_usb_mutex);
 		SAFE_MUTEX_LOCK(&crdr_data->transfer_mutex);
 		crdr_data->closing = 1;
 		SAFE_MUTEX_UNLOCK(&crdr_data->transfer_mutex);
@@ -1989,6 +2000,10 @@ static int32_t SR_Close(struct s_reader *reader)
 		sr_destroy_resources_locked(crdr_data);
 		sr_reap_deferred_locked();
 		cs_writeunlock(__func__, &sr_lock);
+	}
+	else
+	{
+		crdr_data->running = 0;
 	}
 
 	reader->handle_nr = 0;
