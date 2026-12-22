@@ -1095,6 +1095,16 @@ static int32_t dvbapi_get_descrambler_info(void)
 		return 1; // nothing else to do for PCs
 	}
 
+#if defined WITH_COOLAPI || defined WITH_COOLAPI2
+	if(selected_api == COOLAPI)
+	{
+		ca_descramblers_total = INDEX_MAX_LOCAL;
+		cs_log_dbg(D_DVBAPI, "Coolstream API: no ca device, keys are set on the demux channels (%d descramblers)",
+			ca_descramblers_total);
+		return 1;
+	}
+#endif
+
 	int32_t fd = 0, ca_offset = 0;
 	char device_path[128], device_path2[128];
 	struct ca_descr_info descr_info;
@@ -7249,7 +7259,16 @@ void dvbapi_write_cw(int32_t demux_id, int32_t pid, int32_t stream_id, uint8_t *
 			cs_log_dbg(D_DVBAPI, "Demuxer %d write cw%d index: %d (ca_mask %d)",
 				demux_id, n, ca_descr.index, demux[demux_id].ca_mask);
 
-			coolapi_write_cw(demux[demux_id].ca_mask, demux[demux_id].STREAMpids, demux[demux_id].STREAMpidcount, &ca_descr);
+			ca_descr_mode_t *mode = NULL;
+#ifdef WITH_EXTENDED_CW
+			if(cfg.dvbapi_extended_cw_api >= 1)
+			{
+				ca_descr_mode.index = idx;
+				ca_descr_mode.algo = algo;
+				mode = &ca_descr_mode;
+			}
+#endif
+			coolapi_write_cw(demux[demux_id].ca_mask, demux[demux_id].STREAMpids, demux[demux_id].STREAMpidcount, &ca_descr, mode);
 #else
 			int32_t i, j, write_cw = 0;
 			uint32_t usedidx, lastidx;
