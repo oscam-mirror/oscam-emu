@@ -323,22 +323,22 @@ static int32_t ghttp_recv_int(struct s_client *client, uint8_t *buf, int32_t l)
 		{
 			return -1;
 		}
-		n = SSL_read(context->ssl_handle, buf, l);
+		n = SSL_read(context->ssl_handle, buf, l - 1);
 #endif
 	}
 	else
 	{
-		n = cs_recv(client->pfd, buf, l, 0);
+		n = cs_recv(client->pfd, buf, l - 1, 0);
 	}
 
 	if(n > 0)
 	{
 		cs_log_dbg(D_CLIENT, "%s: received %d bytes from %s", client->reader->label, n, remote_txt());
 		client->last = time((time_t *)0);
+		buf[n] = '\0'; // ghttp_recv_chk parses the reply with string functions
 
 		if(n > 400)
 		{
-			buf[n] = '\0';
 			cs_log_dbg(D_CLIENT, "%s: unexpected reply size %d - %s", client->reader->label, n, buf);
 			return -1; // assumes google error, disconnects
 		}
@@ -488,7 +488,7 @@ static int32_t ghttp_recv_chk(struct s_client *client, uint8_t *dcw, int32_t *rc
 {
 	char *data;
 	char *hdrstr;
-	uint8_t *content;
+	uint8_t *content = NULL;
 	int rcode, len, clen = 0;
 	s_ghttp *context = (s_ghttp *)client->ghttp;
 	ECM_REQUEST *er = NULL;
@@ -515,7 +515,20 @@ static int32_t ghttp_recv_chk(struct s_client *client, uint8_t *dcw, int32_t *rc
 	rcode = _get_int_header(buf, "HTTP/1.1 ");
 	clen = _get_int_header(buf, "Content-Length: ");
 
-	content = (uint8_t *)(strstr(data, "\r\n\r\n") + 4);
+	char *hdr_end = strstr(data, "\r\n\r\n");
+	if(hdr_end)
+	{
+		content = (uint8_t *)(hdr_end + 4);
+	}
+	if(!hdr_end || (clen > 0 && clen > n - (int)(content - buf)))
+	{
+		// reply was split over several reads or is malformed; we cannot parse it
+		cs_log_dbg(D_CLIENT, "%s: incomplete http response (%d bytes)", client->reader->label, n);
+		network_tcp_connection_close(client->reader, "receive error");
+		NULLFREE(context->session_id);
+		ll_clear(context->ecm_q);
+		return -1;
+	}
 
 	hdrstr = _get_header_substr(buf, "ETag: \"", "\"\r\n");
 	if(hdrstr)
