@@ -796,8 +796,12 @@ int32_t cs_init_log(void)
 
 	if(cfg.initial_debuglevel > 0)
 	{
+#ifndef WITH_DEBUG
+		cs_log("*** Warning: Debug Support not compiled in ***");
+#else
 		cs_dblevel = cfg.initial_debuglevel;
 		cs_log("debug_level=%d", cs_dblevel);
+#endif
 	}
 
 	return rc;

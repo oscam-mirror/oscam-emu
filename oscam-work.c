@@ -328,8 +328,10 @@ void *work_thread(void *ptr)
 #ifdef READER_VIDEOGUARD
 					if (!reader)
 						{ break; }
+#ifdef WITH_DEBUG
 					dblvl = cs_dblevel;
 					cs_dblevel = dblvl | D_READER;
+#endif
 					rc = cardreader_do_rawcmd(reader, data->ptr);
 					cs_log_dbg(D_TRACE, "sendcmd rc: %i, csystem: %s", rc, reader->csystem->desc);
 					if(rc == -9)
@@ -345,7 +347,9 @@ void *work_thread(void *ptr)
 							cs_log_dump_dbg(D_TRACE, response, *response_length, "sendcmd response:");
 						}
 					}
+#ifdef WITH_DEBUG
 					cs_dblevel = dblvl;
+#endif
 #endif
 					break;
 

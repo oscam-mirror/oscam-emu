@@ -181,25 +181,32 @@ static void show_usage(void)
 	printf(" -I, --syslog-ident <ident> | Set syslog ident. Default: oscam\n");
 	printf(" -S, --show-sensitive    | Do not filter sensitive info (card serials, boxids)\n");
 	printf("                         . from the logs.\n");
-	printf(" -d, --debug <level>     | Set debug level mask used for logging:\n");
-	printf("                         .     0 - No extra debugging (default).\n");
-	printf("                         .     1 - Detailed error messages.\n");
-	printf("                         .     2 - ATR parsing info, ECM, EMM and CW dumps.\n");
-	printf("                         .     4 - Traffic from/to the reader.\n");
-	printf("                         .     8 - Traffic from/to the clients.\n");
-	printf("                         .    16 - Traffic to the reader-device on IFD layer.\n");
-	printf("                         .    32 - Traffic to the reader-device on I/O layer.\n");
-	printf("                         .    64 - EMM logging.\n");
-	printf("                         .   128 - DVBAPI logging.\n");
-	printf("                         .   256 - Loadbalancer logging.\n");
-	printf("                         .   512 - CACHEEX logging.\n");
-	printf("                         .  1024 - Client ECM logging.\n");
-	printf("                         .  2048 - CSP logging.\n");
-	printf("                         .  4096 - CWC logging.\n");
+	if(config_enabled(WITH_DEBUG))
+	{
+		printf(" -d, --debug <level>     | Set debug level mask used for logging:\n");
+		printf("                         .     0 - No extra debugging (default).\n");
+		printf("                         .     1 - Detailed error messages.\n");
+		printf("                         .     2 - ATR parsing info, ECM, EMM and CW dumps.\n");
+		printf("                         .     4 - Traffic from/to the reader.\n");
+		printf("                         .     8 - Traffic from/to the clients.\n");
+		printf("                         .    16 - Traffic to the reader-device on IFD layer.\n");
+		printf("                         .    32 - Traffic to the reader-device on I/O layer.\n");
+		printf("                         .    64 - EMM logging.\n");
+		printf("                         .   128 - DVBAPI logging.\n");
+		printf("                         .   256 - Loadbalancer logging.\n");
+		printf("                         .   512 - CACHEEX logging.\n");
+		printf("                         .  1024 - Client ECM logging.\n");
+		printf("                         .  2048 - CSP logging.\n");
+		printf("                         .  4096 - CWC logging.\n");
 #ifdef CS_CACHEEX_AIO
-	printf("                         .  8192 - CW Cache logging.\n");
+		printf("                         .  8192 - CW Cache logging.\n");
 #endif
-	printf("                         . 65535 - Debug all.\n");
+		printf("                         . 65535 - Debug all.\n");
+	}
+	else
+	{
+		printf(" -d, --debug <level>     | Debug support not compiled in (ignored).\n");
+	}
 	printf("\n Settings:\n");
 	printf(" -p, --pending-ecm <num> | Set the maximum number of pending ECM packets.\n");
 	printf("                         . Default: 32 Max: 4096\n");
@@ -285,7 +292,12 @@ static void parse_cmdline_params(int argc, char **argv)
 			cs_strncpy(cs_confdir, optarg, sizeof(cs_confdir));
 			break;
 		case 'd': // --debug
+#ifdef WITH_DEBUG
 			cs_dblevel = atoi(optarg);
+#else
+			if(atoi(optarg) != 0)
+				{ fprintf(stderr, "WARNING: Debug Support not compiled in, ignoring -d/--debug.\n"); }
+#endif
 			break;
 		case 'g': // --gcollect
 			gbdb = atoi(optarg);
@@ -612,6 +624,7 @@ static void cs_dummy(void)
 	return;
 }
 
+#ifdef WITH_DEBUG
 /* Switch debuglevel forward one step (called when receiving SIGUSR1). */
 static void cs_debug_level(void)
 {
@@ -632,6 +645,7 @@ static void cs_debug_level(void)
 
 	cs_log("debug_level=%d", cs_dblevel);
 }
+#endif
 
 /**
  * write stacktrace to oscam.crash. file is always appended
@@ -768,7 +782,11 @@ static void init_signal(void)
 	set_signal_handler(SIGPIPE, 0, cs_dummy);
 	set_signal_handler(SIGALRM, 0, cs_dummy);
 	set_signal_handler(SIGHUP, 1, cs_reload_config);
+#ifdef WITH_DEBUG
 	set_signal_handler(SIGUSR1, 1, cs_debug_level);
+#else
+	set_signal_handler(SIGUSR1, 1, cs_dummy);
+#endif
 	set_signal_handler(SIGUSR2, 1, cs_card_info);
 	set_signal_handler(OSCAM_SIGNAL_WAKEUP, 0, cs_dummy);
 
