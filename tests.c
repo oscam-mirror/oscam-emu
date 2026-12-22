@@ -580,6 +580,53 @@ static int run_b2i_tests(void)
 	return failures;
 }
 
+static int run_hexdump_tests(void)
+{
+	static const uint8_t data[] = { 0x00, 0x0A, 0xA0, 0xEF };
+	static const struct {
+		int32_t m, n, len;
+		const char *expected;
+	} cases[] = {
+		{ 0, 4,  9, "000AA0EF" },     /* unspaced, exact fit, uppercase + leading zeros */
+		{ 0, 4,  8, "000AA0" },       /* unspaced, truncated */
+		{ 0, 4,  3, "" },             /* unspaced, conservative truncation to empty */
+		{ 0, 4,  1, "" },             /* unspaced, 1-byte buffer */
+		{ 0, 0,  8, "" },             /* unspaced, empty input */
+		{ 1, 4, 13, "00 0A A0 EF " }, /* spaced with trailing space, exact fit */
+		{ 2, 2,  7, "00 0A " },       /* non-1 truthy m, exact fit */
+		{ 1, 4, 12, "00 0A A0 " },    /* spaced, truncated */
+		{ 1, 4,  5, "" },             /* spaced, conservative truncation to empty */
+		{ 1, 0,  1, "" },             /* spaced, empty input */
+	};
+	int failures = 0;
+	char out[32], expect[32];
+	size_t i;
+
+	for(i = 0; i < ARRAY_SIZE(cases); i++)
+	{
+		size_t exp_len = strlen(cases[i].expected);
+		memset(out, 0x55, sizeof(out));
+		memset(expect, 0x55, sizeof(expect));
+		memcpy(expect, cases[i].expected, exp_len + 1);
+		if(cs_hexdump(cases[i].m, data, cases[i].n, out, cases[i].len) != out ||
+		   memcmp(out, expect, sizeof(out)) != 0)
+		{
+			test_failf("cs_hexdump(m=%d, n=%d, len=%d) mismatch (expected \"%s\")",
+				(int)cases[i].m, (int)cases[i].n, (int)cases[i].len, cases[i].expected);
+			failures++;
+		}
+	}
+
+	if(cs_hexdump(0, NULL, 4, out, sizeof(out)) != NULL ||
+	   cs_hexdump(0, data, 4, NULL, sizeof(out)) != NULL)
+	{
+		test_failf("cs_hexdump() must return NULL for NULL buf or target");
+		failures++;
+	}
+
+	return failures;
+}
+
 static int run_random_bytes_tests(void)
 {
 	int failures = 0;
@@ -3109,6 +3156,7 @@ int run_all_tests(void)
 	failures += run_suite("config: parsers & formatters",  run_config_parser_tests);
 	failures += run_suite("config: mk_t formatting/leaks", run_mk_t_tests);
 	failures += run_suite("core: b2i conversion",          run_b2i_tests);
+	failures += run_suite("core: cs_hexdump formatting",   run_hexdump_tests);
 	failures += run_suite("core: CSPRNG get_random_bytes", run_random_bytes_tests);
 #ifdef CW_CYCLE_CHECK
 	failures += run_suite("core: CW cycle check",          run_cwcycle_tests);

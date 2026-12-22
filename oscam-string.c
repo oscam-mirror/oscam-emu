@@ -289,12 +289,15 @@ bool streq(const char *s1, const char *s2)
 
 char *cs_hexdump(int32_t m, const uint8_t *buf, int32_t n, char *target, int32_t len)
 {
+	static const char hexdigits[] = "0123456789ABCDEF";
 	int32_t i = 0;
+	char *out = target;
+
 	if(target == NULL || buf == NULL)
 	{
 		return NULL;
 	}
-	target[0] = '\0';
+
 	m = m ? 3 : 2;
 
 	if(m * n >= len)
@@ -304,9 +307,16 @@ char *cs_hexdump(int32_t m, const uint8_t *buf, int32_t n, char *target, int32_t
 
 	while(i < n)
 	{
-		snprintf(target + (m * i), len - (m * i), "%02X%s", *buf++, m > 2 ? " " : "");
+		uint8_t byte = *buf++;
+		*out++ = hexdigits[byte >> 4];
+		*out++ = hexdigits[byte & 0x0F];
+		if(m > 2)
+		{
+			*out++ = ' ';
+		}
 		i++;
 	}
+	*out = '\0';
 	return target;
 }
 
