@@ -1219,6 +1219,7 @@ int32_t b64decode(uint8_t *result)
 				break;
 		}
 	}
+	if(j > 0) { result[j] = '\0'; }
 	return j;
 }
 

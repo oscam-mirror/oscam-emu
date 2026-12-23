@@ -627,6 +627,43 @@ static int run_hexdump_tests(void)
 	return failures;
 }
 
+static int run_b64decode_tests(void)
+{
+	static const struct {
+		const char *in;
+		const char *expected;
+	} cases[] = {
+		{ "YQ==",                 "a" },               /* == padding */
+		{ "YWI=",                 "ab" },              /* = padding */
+		{ "YWJjLmV4YW1wbGUub3Jn", "abc.example.org" }, /* unpadded multiple of 4 */
+	};
+	int failures = 0;
+	size_t i;
+
+	for(i = 0; i < ARRAY_SIZE(cases); i++)
+	{
+		char buf[32];
+		int32_t len;
+
+		snprintf(buf, sizeof(buf), "%s", cases[i].in);
+		len = b64decode((uint8_t *)buf);
+		if(len != (int32_t)strlen(cases[i].expected) || strcmp(buf, cases[i].expected) != 0)
+		{
+			test_failf("b64decode(\"%s\"): got len=%d \"%s\", expected len=%zu \"%s\"",
+				cases[i].in, (int)len, buf, strlen(cases[i].expected), cases[i].expected);
+			failures++;
+		}
+	}
+
+	if(b64decode(NULL) != 0)
+	{
+		test_failf("b64decode(NULL) must return 0");
+		failures++;
+	}
+
+	return failures;
+}
+
 static int run_random_bytes_tests(void)
 {
 	int failures = 0;
@@ -3157,6 +3194,7 @@ int run_all_tests(void)
 	failures += run_suite("config: mk_t formatting/leaks", run_mk_t_tests);
 	failures += run_suite("core: b2i conversion",          run_b2i_tests);
 	failures += run_suite("core: cs_hexdump formatting",   run_hexdump_tests);
+	failures += run_suite("core: b64decode termination",   run_b64decode_tests);
 	failures += run_suite("core: CSPRNG get_random_bytes", run_random_bytes_tests);
 #ifdef CW_CYCLE_CHECK
 	failures += run_suite("core: CW cycle check",          run_cwcycle_tests);
