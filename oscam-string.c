@@ -134,12 +134,6 @@ bool cs_strncat(char *destination, char *source, size_t destination_size)
 		return false;
 	}
 
-	if ((dest_sz + source_sz) == 0)
-	{
-		cs_log("ERROR, booth destination and source with zero size!");
-		return false;
-	}
-
 	if ((dest_sz + source_sz) < destination_size)
 	{
 		if (dest_sz)

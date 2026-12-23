@@ -624,6 +624,16 @@ static int run_hexdump_tests(void)
 		failures++;
 	}
 
+	{
+		char dst[1] = "";
+		char src[] = "";
+		if(!cs_strncat(dst, src, sizeof(dst)) || dst[0] != '\0')
+		{
+			test_failf("cs_strncat(\"\", \"\", 1) must succeed and preserve NUL terminator");
+			failures++;
+		}
+	}
+
 	return failures;
 }
 
@@ -3193,7 +3203,7 @@ int run_all_tests(void)
 	failures += run_suite("config: parsers & formatters",  run_config_parser_tests);
 	failures += run_suite("config: mk_t formatting/leaks", run_mk_t_tests);
 	failures += run_suite("core: b2i conversion",          run_b2i_tests);
-	failures += run_suite("core: cs_hexdump formatting",   run_hexdump_tests);
+	failures += run_suite("core: cs_hexdump & cs_strncat", run_hexdump_tests);
 	failures += run_suite("core: b64decode termination",   run_b64decode_tests);
 	failures += run_suite("core: CSPRNG get_random_bytes", run_random_bytes_tests);
 #ifdef CW_CYCLE_CHECK
