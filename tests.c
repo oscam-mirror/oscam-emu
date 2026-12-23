@@ -674,6 +674,39 @@ static int run_b64decode_tests(void)
 	return failures;
 }
 
+static int run_trim_tests(void)
+{
+	static const struct {
+		const char *in;
+		const char *expected;
+	} cases[] = {
+		{ "\tnice = 5\n",  "nice = 5" },
+		{ "\t [reader]",   "[reader]" },
+		{ "\r\nabc\r\n",   "abc" },
+		{ "\nabc",         "abc" },
+		{ "\t a b\tc \t",  "a b\tc" },
+	};
+	int failures = 0;
+	size_t i;
+
+	for(i = 0; i < ARRAY_SIZE(cases); i++)
+	{
+		char buf[32];
+		char *res;
+
+		snprintf(buf, sizeof(buf), "%s", cases[i].in);
+		res = trim(buf);
+		if(res != buf || strcmp(res, cases[i].expected) != 0)
+		{
+			test_failf("trim() case %zu: got \"%s\", expected \"%s\"",
+				i, res, cases[i].expected);
+			failures++;
+		}
+	}
+
+	return failures;
+}
+
 static int run_random_bytes_tests(void)
 {
 	int failures = 0;
@@ -3205,6 +3238,7 @@ int run_all_tests(void)
 	failures += run_suite("core: b2i conversion",          run_b2i_tests);
 	failures += run_suite("core: cs_hexdump & cs_strncat", run_hexdump_tests);
 	failures += run_suite("core: b64decode termination",   run_b64decode_tests);
+	failures += run_suite("core: trim leading whitespace", run_trim_tests);
 	failures += run_suite("core: CSPRNG get_random_bytes", run_random_bytes_tests);
 #ifdef CW_CYCLE_CHECK
 	failures += run_suite("core: CW cycle check",          run_cwcycle_tests);

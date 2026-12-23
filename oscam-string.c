@@ -201,7 +201,7 @@ char *trim(char *txt)
 	int32_t l;
 	char *p1, *p2;
 
-	if(*txt == ' ')
+	if((*txt == ' ') || (*txt == '\t') || (*txt == '\n') || (*txt == '\r'))
 	{
 		for(p1 = p2 = txt; (*p1 == ' ') || (*p1 == '\t') || (*p1 == '\n') || (*p1 == '\r'); p1++)
 			{ ; }
