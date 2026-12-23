@@ -138,7 +138,7 @@ char *mk_t_ftab(FTAB *ftab)
 	for(i = 0; i < ftab->nfilts; i++)
 	{
 		FILTER *cur = &ftab->filts[i];
-		pos += snprintf(ret + pos, maxlen - pos, "%s%04X:", semicolon, cur->caid);
+		pos += snprintf(ret + pos, maxlen - pos, "%s%04X%s", semicolon, cur->caid, cur->nprids ? ":" : "");
 		semicolon = ";";
 		comma = "";
 

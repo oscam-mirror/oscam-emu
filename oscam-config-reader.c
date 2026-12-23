@@ -675,9 +675,16 @@ void ftab_fn(const char *token, char *value, void *setting, long ftab_type, FILE
 	if(value)
 	{
 		if(cs_strlen(value))
-			chk_ftab(value, ftab);
+		{
+			if(ftab_type & FTAB_FBPCAID)
+				{ chk_ftab_ex(value, ftab, CHK_FTAB_ALLOW_CAID); }
+			else if(ftab_type & FTAB_DOUBLECHECK)
+				{ chk_ftab_ex(value, ftab, CHK_FTAB_ALLOW_CAID | CHK_FTAB_COMMA_CAIDS); }
+			else
+				{ chk_ftab(value, ftab); }
+		}
 		else
-			ftab_clear(ftab);
+			{ ftab_clear(ftab); }
 		return;
 	}
 	if(ftab_type & FTAB_READER)

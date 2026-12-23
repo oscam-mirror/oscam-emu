@@ -28,6 +28,8 @@
 
 #include "oscam-array.h"
 #include "oscam-cache.h"
+#include "oscam-chk.h"
+#include "oscam-config.h"
 #include "oscam-lock.h"
 #include "oscam-reader.h"
 #include "oscam-string.h"
@@ -221,6 +223,9 @@ DEFINE_TEST_ADAPTERS(tuntab,            TUNTAB,            ttnum)
 DEFINE_TEST_ADAPTERS(ftab,              FTAB,              nfilts)
 DEFINE_TEST_ADAPTERS(caidvaluetab,      CAIDVALUETAB,      cvnum)
 DEFINE_TEST_ADAPTERS(caidtab,           CAIDTAB,           ctnum)
+
+static void chk_ftab_caid_adapter(char *value, void *data)   { chk_ftab_ex(value, (FTAB *)data, CHK_FTAB_ALLOW_CAID); }
+static void chk_ftab_dcheck_adapter(char *value, void *data) { chk_ftab_ex(value, (FTAB *)data, CHK_FTAB_ALLOW_CAID | CHK_FTAB_COMMA_CAIDS); }
 
 #undef DEFINE_TEST_ADAPTERS
 
@@ -437,10 +442,62 @@ static int run_config_parser_tests(void)
 			{ .in = ":.,",                 .out = "" },
 			{ .in = ":;.,",                .out = "" },
 			{ .in = ".:;,",                .out = "" },
+			{ .in = "0500",                .out = "" },
+			{ .in = "0500:023800;0100",    .out = "0500:023800" },
 			{ .in = NULL },
 		},
 	};
 	failures += run_parser_test(&ftab_test);
+
+	struct test_type ftab_caid_test =
+	{
+		.desc        = "ftab_caid",
+		.data        = &ftab,
+		.data_c      = &ftab_c,
+		.data_sz     = sizeof(ftab),
+		.chk_fn      = &chk_ftab_caid_adapter,
+		.mk_t_fn     = &mk_t_ftab_adapter,
+		.clear_fn    = &clear_ftab_adapter,
+		.clone_fn    = &clone_ftab_adapter,
+		.has_data_fn = &has_data_ftab_adapter,
+		.test_vec    = (const struct test_vec[])
+		{
+			{ .in = "0500" },
+			{ .in = "0500;0100" },
+			{ .in = "09",                          .out = "0009" },
+			{ .in = "1234:234567;89;10:345678",    .out = "1234:234567;0089;0010:345678" },
+			{ .in = "0500:023800;0100" },
+			{ .in = "0500:",                       .out = "" },
+			{ .in = "0500:zz",                     .out = "" },
+			{ .in = "0500:,,",                     .out = "" },
+			{ .in = "10500",                       .out = "" },
+			{ .in = "0500,0100",                   .out = "" },
+			{ .in = NULL },
+		},
+	};
+	failures += run_parser_test(&ftab_caid_test);
+
+	struct test_type ftab_dcheck_test =
+	{
+		.desc        = "ftab_double_check",
+		.data        = &ftab,
+		.data_c      = &ftab_c,
+		.data_sz     = sizeof(ftab),
+		.chk_fn      = &chk_ftab_dcheck_adapter,
+		.mk_t_fn     = &mk_t_ftab_adapter,
+		.clear_fn    = &clear_ftab_adapter,
+		.clone_fn    = &clone_ftab_adapter,
+		.has_data_fn = &has_data_ftab_adapter,
+		.test_vec    = (const struct test_vec[])
+		{
+			{ .in = "0100,0500",                   .out = "0100;0500" },
+			{ .in = "0500:023800;0100,09",         .out = "0500:023800;0100;0009" },
+			{ .in = "0100;0500" },
+			{ .in = "0500:;0500:zz;0500:,,;10500", .out = "" },
+			{ .in = NULL },
+		},
+	};
+	failures += run_parser_test(&ftab_dcheck_test);
 
 	CAIDVALUETAB caidvaluetab, caidvaluetab_c;
 	struct test_type caidvaluetab_test =
@@ -522,6 +579,78 @@ static int run_config_parser_tests(void)
 		},
 	};
 	failures += run_parser_test(&caidtab_test);
+
+	/* End-to-end config callback, serialization/re-parse, and runtime matching */
+	{
+		struct s_reader rdr;
+		ECM_REQUEST er;
+		char tok_fb[] = "fallback_percaid", tok_id[] = "ident", sec[] = "global";
+		char val_fb[] = "0500:023800;0100;09", val_dc[] = "0100,09", val_plain1[] = "0500", val_plain2[] = "0500";
+		char *ser, *rep;
+
+		memset(&rdr, 0, sizeof(rdr));
+		memset(&er, 0, sizeof(er));
+
+		chk_reader(tok_fb, val_fb, &rdr);
+		ser = mk_t_ftab(&rdr.fallback_percaid);
+		if(strcmp(ser, "0500:023800;0100;0009") != 0)
+		{
+			test_failf("fallback_percaid serialized as \"%s\"", ser);
+			failures++;
+		}
+		rep = cs_strdup(ser);
+		free_mk_t(ser);
+		chk_reader(tok_fb, rep, &rdr);
+		free(rep);
+
+		er.caid = 0x0500; er.prid = 0x023800;
+		if(!chk_is_fixed_fallback(&rdr, &er)) { test_failf("fallback_percaid missed 0500:023800"); failures++; }
+		er.caid = 0x0500; er.prid = 0x030B00;
+		if(chk_is_fixed_fallback(&rdr, &er))  { test_failf("fallback_percaid broadened 0500:023800"); failures++; }
+		er.caid = 0x0100; er.prid = 0x000068;
+		if(!chk_is_fixed_fallback(&rdr, &er)) { test_failf("fallback_percaid missed CAID-only 0100"); failures++; }
+		er.caid = 0x098C; er.prid = 0x000000;
+		if(!chk_is_fixed_fallback(&rdr, &er)) { test_failf("fallback_percaid missed wildcard 09"); failures++; }
+		er.caid = 0x1830; er.prid = 0x000000;
+		if(chk_is_fixed_fallback(&rdr, &er))  { test_failf("fallback_percaid matched unrelated 1830"); failures++; }
+
+		chk_reader(tok_id, val_plain1, &rdr);
+		if(rdr.ftab.nfilts != 0)
+		{
+			test_failf("strict reader ident unexpectedly accepted plain CAID");
+			failures++;
+		}
+		ftab_clear(&rdr.fallback_percaid);
+		ftab_clear(&rdr.ftab);
+
+		config_set(sec, "double_check_caid", val_dc);
+		ser = mk_t_ftab(&cfg.double_check_caid);
+		if(strcmp(ser, "0100;0009") != 0)
+		{
+			test_failf("double_check_caid serialized as \"%s\"", ser);
+			failures++;
+		}
+		rep = cs_strdup(ser);
+		free_mk_t(ser);
+		config_set(sec, "double_check_caid", rep);
+		free(rep);
+
+		er.caid = 0x0100; er.prid = 0x000068;
+		if(!is_double_check_caid(&er, &cfg.double_check_caid)) { test_failf("is_double_check_caid missed 0100"); failures++; }
+		er.caid = 0x098C; er.prid = 0x000000;
+		if(!is_double_check_caid(&er, &cfg.double_check_caid)) { test_failf("is_double_check_caid missed wildcard 09"); failures++; }
+		er.caid = 0x1830; er.prid = 0x000000;
+		if(is_double_check_caid(&er, &cfg.double_check_caid))  { test_failf("is_double_check_caid matched unrelated 1830"); failures++; }
+
+		config_set(sec, "disablecrccws_only_for", val_plain2);
+		if(cfg.disablecrccws_only_for.nfilts != 0)
+		{
+			test_failf("strict disablecrccws_only_for unexpectedly accepted plain CAID");
+			failures++;
+		}
+		ftab_clear(&cfg.double_check_caid);
+		ftab_clear(&cfg.disablecrccws_only_for);
+	}
 
 	return failures;
 }

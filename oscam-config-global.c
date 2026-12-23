@@ -533,7 +533,7 @@ static const struct config_list global_opts[] =
 	DEF_OPT_INT32("lb_auto_timeout_p"              , OFS(lb_auto_timeout_p)             , DEFAULT_LB_AUTO_TIMEOUT_P),
 	DEF_OPT_INT32("lb_auto_timeout_t"              , OFS(lb_auto_timeout_t)             , DEFAULT_LB_AUTO_TIMEOUT_T),
 #endif
-	DEF_OPT_FUNC("double_check_caid"               , OFS(double_check_caid)             , chk_ftab_fn),
+	DEF_OPT_FUNC_X("double_check_caid"             , OFS(double_check_caid)             , ftab_fn, FTAB_DOUBLECHECK),
 	DEF_OPT_STR("ecmfmt"                           , OFS(ecmfmt)                        , NULL),
 	DEF_OPT_INT32("failbantime"                    , OFS(failbantime)                   , 0),
 	DEF_OPT_INT32("failbancount"                   , OFS(failbancount)                  , 0),

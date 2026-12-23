@@ -70,6 +70,7 @@ enum ftab_fn
 	FTAB_LOCALCARDS            = 0x20,
 	FTAB_IGNCHKSMCAID          = 0x40,
 	FTAB_IGNCRCCEX4USERONLYFOR = 0x80,
+	FTAB_DOUBLECHECK           = 0x100,
 	FTAB_CCCGBXRESHARE         = 0x200
 };
 
