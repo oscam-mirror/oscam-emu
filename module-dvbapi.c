@@ -4499,7 +4499,11 @@ int32_t dvbapi_parse_capmt(const uint8_t *buffer, uint32_t length, int32_t connf
 	parameters.srvtype = -1;
 
 #if defined WITH_COOLAPI || defined WITH_COOLAPI2
-	ca_pmt_list_management = CA_PMT_LIST_ONLY;
+	ca_pmt_list_management = buffer[0];
+	if(ca_pmt_list_management > CA_PMT_LIST_UPDATE)
+	{
+		ca_pmt_list_management = CA_PMT_LIST_ONLY;
+	}
 #else
 	ca_pmt_list_management = buffer[0];
 #endif
