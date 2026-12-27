@@ -5210,24 +5210,24 @@ int32_t dvbapi_net_init_listenfd(void)
 {
 	int32_t listenfd;
 	struct SOCKADDR servaddr;
+	socklen_t servaddr_len = cs_sockaddr(&servaddr, &cfg.dvbapi_srvip, (uint16_t)dvbapi_listenport_active);
 
-	memset(&servaddr, 0, sizeof(servaddr));
-	SIN_GET_FAMILY(servaddr) = DEFAULT_AF;
-	SIN_GET_ADDR(servaddr) = cfg.dvbapi_srvip;
-	SIN_GET_PORT(servaddr) = htons((uint16_t)dvbapi_listenport_active);
-
-	if((listenfd = socket(DEFAULT_AF, SOCK_STREAM, 0)) < 0)
+	if(!servaddr_len)
 	{
+		cs_log("dvbapi: cannot bind configured IPv6 address %s without IPv6 support", cs_inet_ntoa(cfg.dvbapi_srvip));
 		return 0;
 	}
 
-	set_socket_dualstack(listenfd);
+	if((listenfd = cs_socket(SOCK_STREAM, 0)) < 0)
+	{
+		return 0;
+	}
 
 	int32_t opt = 1;
 	setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, (void *)&opt, sizeof(opt));
 	set_so_reuseport(listenfd);
 
-	if(bind_with_wait(listenfd, (struct sockaddr *)&servaddr, sizeof(servaddr), "dvbapi") < 0)
+	if(bind_with_wait(listenfd, (struct sockaddr *)&servaddr, servaddr_len, "dvbapi") < 0)
 	{
 		int saved_errno = errno;
 		close(listenfd);

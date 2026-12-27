@@ -29,6 +29,7 @@ static pthread_cond_t log_thread_sleep_cond;
 static pthread_mutex_t log_thread_sleep_cond_mutex;
 static int32_t syslog_socket = -1;
 static struct SOCKADDR syslog_addr;
+static socklen_t syslog_addr_len;
 
 
 struct s_log
@@ -375,7 +376,7 @@ static void write_to_log(char *txt, struct s_log *log, int8_t do_flush)
 			}
 
 			snprintf(tmp, sizeof(tmp), "%s %s oscam[%u]: %s", timebuf, hostname, getpid(), txt + log->header_info_offset);
-			sendto(syslog_socket, tmp, cs_strlen(tmp), 0, (struct sockaddr*) &syslog_addr, sizeof(syslog_addr));
+			sendto(syslog_socket, tmp, cs_strlen(tmp), 0, (struct sockaddr*) &syslog_addr, syslog_addr_len);
 		}
 	}
 
@@ -753,20 +754,19 @@ static void init_syslog_socket(void)
 	{
 		IN_ADDR_T in_addr;
 
-		if ((syslog_socket = socket(DEFAULT_AF, SOCK_DGRAM, IPPROTO_UDP)) == -1)
+		set_null_ip(&in_addr);
+		cs_resolve(cfg.sysloghost, &in_addr, NULL, NULL);
+		if(!IP_ISSET(in_addr))
+			{ return; }
+
+		syslog_addr_len = cs_sockaddr(&syslog_addr, &in_addr, (uint16_t)cfg.syslogport);
+		if(!syslog_addr_len)
+			{ return; }
+
+		if ((syslog_socket = cs_socket(SOCK_DGRAM, IPPROTO_UDP)) == -1)
 		{
 			perror("Socket create error!");
 		}
-		else
-		{
-			set_socket_dualstack(syslog_socket);
-		}
-
-		memset((char *) &syslog_addr, 0, sizeof(syslog_addr));
-		SIN_GET_FAMILY(syslog_addr) = DEFAULT_AF;
-		SIN_GET_PORT(syslog_addr) = htons(cfg.syslogport);
-		cs_resolve(cfg.sysloghost, &in_addr, NULL, NULL);
-		SIN_GET_ADDR(syslog_addr) = in_addr;
 	}
 }
 

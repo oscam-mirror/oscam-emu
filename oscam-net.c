@@ -289,7 +289,7 @@ void cs_getIPv6fromHost(const char *hostname, struct in6_addr *addr, struct sock
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_socktype = SOCK_STREAM;
 
-	if (forceV4)
+	if (forceV4 || !cs_ipv6_available())
 	{
 		hints.ai_family = AF_INET;
 	}
@@ -770,6 +770,78 @@ IN_ADDR_T cs_sockaddr_ip(const struct SOCKADDR *sa)
 	return ((const struct sockaddr_in6 *)sa)->sin6_addr;
 #else
 	return sa->sin_addr.s_addr;
+#endif
+}
+
+#ifdef IPV6SUPPORT
+static pthread_once_t ipv6_avail_once = PTHREAD_ONCE_INIT;
+static bool ipv6_available = true;
+
+static void detect_ipv6_available(void)
+{
+	int32_t fd = socket(AF_INET6, SOCK_DGRAM, 0);
+	if(fd >= 0)
+		{ close(fd); }
+	ipv6_available = (fd >= 0 || (errno != EAFNOSUPPORT && errno != EPROTONOSUPPORT));
+}
+
+bool cs_ipv6_available(void)
+{
+	pthread_once(&ipv6_avail_once, detect_ipv6_available);
+	return ipv6_available;
+}
+#endif
+
+/* Create a dual-stack IPv6 socket when IPv6 is available, or an IPv4 socket otherwise. */
+int32_t cs_socket(int32_t type, int32_t proto)
+{
+#ifdef IPV6SUPPORT
+	if(cs_ipv6_available())
+	{
+		int32_t fd = socket(AF_INET6, type, proto);
+		if(fd >= 0)
+			{ set_socket_dualstack(fd); }
+		return fd;
+	}
+#endif
+	return socket(AF_INET, type, proto);
+}
+
+/*
+ * Fill sa for a socket created by cs_socket() and return its length,
+ * or 0 (with errno=EAFNOSUPPORT) if ip is a native IPv6 address without kernel IPv6.
+ */
+socklen_t cs_sockaddr(struct SOCKADDR *sa, const IN_ADDR_T *ip, uint16_t port)
+{
+	memset(sa, 0, sizeof(struct SOCKADDR));
+#ifdef IPV6SUPPORT
+	if(cs_ipv6_available())
+	{
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)sa;
+		sin6->sin6_family = AF_INET6;
+		sin6->sin6_port = htons(port);
+		sin6->sin6_addr = *ip;
+		return sizeof(struct sockaddr_in6);
+	}
+
+	struct sockaddr_in *sin = (struct sockaddr_in *)sa;
+	sin->sin_family = AF_INET;
+	sin->sin_port = htons(port);
+	if(IN6_IS_ADDR_V4MAPPED(ip) || IN6_IS_ADDR_V4COMPAT(ip))
+	{
+		memcpy(&sin->sin_addr.s_addr, ip->s6_addr + 12, 4);
+		return sizeof(struct sockaddr_in);
+	}
+	if(IN6_IS_ADDR_UNSPECIFIED(ip))
+		{ return sizeof(struct sockaddr_in); }
+
+	errno = EAFNOSUPPORT;
+	return 0;
+#else
+	sa->sin_family = AF_INET;
+	sa->sin_port = htons(port);
+	sa->sin_addr.s_addr = *ip;
+	return sizeof(struct sockaddr_in);
 #endif
 }
 
