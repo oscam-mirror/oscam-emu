@@ -285,7 +285,7 @@ void cs_getIPv6fromHost(const char *hostname, struct in6_addr *addr, struct sock
 {
 	uint32_t ipv4addr = 0;
 	uint8_t ipv6_found = 0;
-	struct addrinfo hints, *res = NULL;
+	struct addrinfo hints, *res = NULL, *ai;
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_socktype = SOCK_STREAM;
 
@@ -306,28 +306,23 @@ void cs_getIPv6fromHost(const char *hostname, struct in6_addr *addr, struct sock
 	}
 	else
 	{
-		while (res)
+		// walk the list with its own pointer: res must stay the head for freeaddrinfo()
+		for(ai = res; ai; ai = ai->ai_next)
 		{
 			if ((!forceV4 && !ipv6_found) || (forceV4))
 			{
-				ipv4addr = ((struct sockaddr_in *)(res->ai_addr))->sin_addr.s_addr;
-				if(res->ai_family == AF_INET)
+				ipv4addr = ((struct sockaddr_in *)(ai->ai_addr))->sin_addr.s_addr;
+				if(ai->ai_family == AF_INET)
 					{ cs_in6addr_ipv4map(addr, ipv4addr); }
 				else
 				{
-					IP_ASSIGN(*addr, SIN_GET_ADDR(*res->ai_addr));
+					IP_ASSIGN(*addr, SIN_GET_ADDR(*ai->ai_addr));
 					ipv6_found = 1;
 				}
 				if(sa)
-					{ memcpy(sa, res->ai_addr, res->ai_addrlen); }
+					{ memcpy(sa, ai->ai_addr, ai->ai_addrlen); }
 				if(sa_len)
-					{ *sa_len = res->ai_addrlen; }
-
-				res = res->ai_next;
-			}
-			else
-			{
-				res = res->ai_next;
+					{ *sa_len = ai->ai_addrlen; }
 			}
 		}
 	}
