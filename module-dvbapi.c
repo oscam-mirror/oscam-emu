@@ -7070,7 +7070,7 @@ static void *dvbapi_main_local(void *cli)
 							if(dvbapi_listenport_active)
 							{
 								// update webif data
-								client->ip = SIN_GET_ADDR(servaddr);
+								client->ip = cs_sockaddr_ip(&servaddr);
 								client->port = ntohs(SIN_GET_PORT(servaddr));
 							}
 

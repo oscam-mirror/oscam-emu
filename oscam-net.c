@@ -656,12 +656,13 @@ int32_t accept_connection(struct s_module *module, int8_t module_idx, int8_t por
 		if((n = recvfrom(port->fd, buf + 3, 1024 - 3, 0, (struct sockaddr *)&cad, (socklen_t *)&scad)) > 0)
 		{
 			uint16_t rl;
-			cl = find_client_by_ip(SIN_GET_ADDR(cad), ntohs(SIN_GET_PORT(cad)));
+			IN_ADDR_T ip = cs_sockaddr_ip(&cad);
+			cl = find_client_by_ip(ip, ntohs(SIN_GET_PORT(cad)));
 			rl = n;
 			buf[0] = 'U';
 			memcpy(buf + 1, &rl, 2);
 
-			if(cs_check_violation(SIN_GET_ADDR(cad), port->s_port))
+			if(cs_check_violation(ip, port->s_port))
 			{
 				NULLFREE(buf);
 				return 0;
@@ -669,12 +670,12 @@ int32_t accept_connection(struct s_module *module, int8_t module_idx, int8_t por
 
 			cs_log_dbg(D_TRACE, "got %d bytes on port %d from ip %s:%d client %s",
 							n, port->s_port,
-							cs_inet_ntoa(SIN_GET_ADDR(cad)), SIN_GET_PORT(cad),
+							cs_inet_ntoa(ip), SIN_GET_PORT(cad),
 							username(cl));
 
 			if(!cl)
 			{
-				cl = create_client(SIN_GET_ADDR(cad));
+				cl = create_client(ip);
 				if(!cl) { return 0; }
 
 				cl->module_idx = module_idx;
@@ -698,14 +699,15 @@ int32_t accept_connection(struct s_module *module, int8_t module_idx, int8_t por
 		int32_t pfd3;
 		if((pfd3 = accept(port->fd, (struct sockaddr *)&cad, (socklen_t *)&scad)) > 0)
 		{
+			IN_ADDR_T ip = cs_sockaddr_ip(&cad);
 
-			if(cs_check_violation(SIN_GET_ADDR(cad), port->s_port))
+			if(cs_check_violation(ip, port->s_port))
 			{
 				close(pfd3);
 				return 0;
 			}
 
-			cl = create_client(SIN_GET_ADDR(cad));
+			cl = create_client(ip);
 			if(cl == NULL)
 			{
 				close(pfd3);
@@ -752,6 +754,22 @@ int32_t set_socket_dualstack(int32_t fd)
 #else
 	(void)fd;
 	return 0;
+#endif
+}
+
+/* Extract the IP address from a socket address, mapping IPv4 to v4-mapped IPv6 when IPV6SUPPORT is enabled. */
+IN_ADDR_T cs_sockaddr_ip(const struct SOCKADDR *sa)
+{
+#ifdef IPV6SUPPORT
+	if(((const struct sockaddr *)sa)->sa_family == AF_INET)
+	{
+		IN_ADDR_T ip;
+		cs_in6addr_ipv4map(&ip, ((const struct sockaddr_in *)sa)->sin_addr.s_addr);
+		return ip;
+	}
+	return ((const struct sockaddr_in6 *)sa)->sin6_addr;
+#else
+	return sa->sin_addr.s_addr;
 #endif
 }
 
