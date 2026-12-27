@@ -435,6 +435,11 @@
       echo "List some debug information..."
       git status --verbose || true
 
+      if head_tag="$(git describe --exact-match --tags HEAD 2>/dev/null)"; then
+        echo "HEAD is already tagged as $head_tag; skipping versioning to keep tag-version idempotent on pipeline re-runs."
+        exit 0
+      fi
+
     - !reference [.helper, jq-installer]
 
     - |
@@ -468,7 +473,11 @@
       sed -i "/^#define CS_VERSION/s/\.[0-9].*\"/.$new_ver\"/" globals.h
       git diff globals.h
       git add globals.h
-      git commit --amend --no-edit
+      if git diff --cached --quiet; then
+        echo "Nothing to amend; keeping HEAD commit as-is."
+      else
+        git commit --amend --no-edit
+      fi
       sha=$(git rev-parse HEAD)
 
     - |
