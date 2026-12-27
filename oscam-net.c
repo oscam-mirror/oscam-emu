@@ -740,6 +740,21 @@ void set_so_reuseport(int fd) {
 #endif
 }
 
+/*
+ * Allow an IPv6 socket to handle IPv4-mapped addresses (IPV6_V6ONLY=0).
+ * Returns 0 on success (or when unused), -1 on error with errno set.
+ */
+int32_t set_socket_dualstack(int32_t fd)
+{
+#if defined(IPV6SUPPORT) && defined(IPV6_V6ONLY)
+	int32_t val = 0;
+	return setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&val, sizeof(val));
+#else
+	(void)fd;
+	return 0;
+#endif
+}
+
 int32_t bind_with_wait(int32_t fd, const struct sockaddr *addr, socklen_t addrlen, const char *desc)
 {
 	int32_t remaining = (cfg.bindwait > 0) ? cfg.bindwait : 0;
@@ -835,17 +850,10 @@ int32_t start_listener(struct s_module *module, struct s_port *port)
 		return 0;
 #endif
 	}
-#if defined(IPV6SUPPORT) && defined(IPV6_V6ONLY)
-	else
+	else if(set_socket_dualstack(port->fd) < 0)
 	{
-		// set the server socket option to listen on IPv4 and IPv6 simultaneously
-		int val = 0;
-		if(setsockopt(port->fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&val, sizeof(val)) < 0)
-		{
-			cs_log("%s: setsockopt(IPV6_V6ONLY) failed (errno=%d: %s)", module->desc, errno, strerror(errno));
-		}
+		cs_log("%s: setsockopt(IPV6_V6ONLY) failed (errno=%d: %s)", module->desc, errno, strerror(errno));
 	}
-#endif
 
 	ov = 1;
 	if(setsockopt(port->fd, SOL_SOCKET, SO_REUSEADDR, (void *)&ov, sizeof(ov)) < 0)

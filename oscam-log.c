@@ -757,6 +757,10 @@ static void init_syslog_socket(void)
 		{
 			perror("Socket create error!");
 		}
+		else
+		{
+			set_socket_dualstack(syslog_socket);
+		}
 
 		memset((char *) &syslog_addr, 0, sizeof(syslog_addr));
 		SIN_GET_FAMILY(syslog_addr) = DEFAULT_AF;
