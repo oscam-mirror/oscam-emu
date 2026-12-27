@@ -760,6 +760,7 @@ int32_t hostResolve(struct s_reader *rdr)
 
 	IN_ADDR_T last_ip;
 	IP_ASSIGN(last_ip, cl->ip);
+	in_port_t port = SIN_GET_PORT(cl->udp_sa);
 /*
 	force v4/v6 hostResolve
 */
@@ -777,6 +778,7 @@ int32_t hostResolve(struct s_reader *rdr)
 	}
 #endif
 	IP_ASSIGN(SIN_GET_ADDR(cl->udp_sa), cl->ip);
+	SIN_GET_PORT(cl->udp_sa) = port; // resolving must not reset the port of a reader that is in use
 
 	if(!IP_EQUAL(cl->ip, last_ip))
 	{
