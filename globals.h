@@ -372,7 +372,7 @@
 #define WIKI_URL				"https://git.streamboard.info/common/oscam/-/wikis"
 #define BOARD_URL				"https://github.com/oscam-mirror/oscam-emu/discussions"
 #ifndef CS_VERSION
-#define CS_VERSION				"2.26.12-12049"
+#define CS_VERSION				"2.26.12-12098"
 #endif
 #ifndef CS_GIT_COMMIT
 #define CS_GIT_COMMIT			"a2b4c6d8"
@@ -708,6 +708,7 @@ typedef struct cs_mutexlock
 	const char		*name;
 	int8_t			flag;
 	int16_t			writelock, readlock;
+	int16_t			writewait, readwait;
 } CS_MUTEX_LOCK;
 
 #include "oscam-llist.h"
@@ -1586,6 +1587,10 @@ struct s_reader										// contains device info, reader info and card info
 	int8_t			audisabled;						// exclude reader from auto AU
 	struct timeb	emm_last;							// time of last successfully written emm
 	struct s_client	*client;						// pointer to 'r'client this reader is running in
+	struct s_client	*cleanup_client;				// client owning reader teardown until free_client() completes
+	uint64_t		cleanup_id;						// unique monotonic reader instance id for deferred/async restarts
+	bool			cleanup_retiring;				// reader is being deleted or reloaded; block new client starts
+	bool			cleanup_restart_on_done;		// restart reader once delayed cleanup completes (reload rollback)
 	LLIST			*ll_entitlements;				// entitlements
 	int8_t			enable;
 	int8_t			active;

@@ -3,7 +3,7 @@
 		<TABLE CLASS="config">
 			<TR><TH COLSPAN="2">Edit Global Config</TH></TR>
 			<TR><TD><A>Serverip:</A></TD><TD><input name="serverip" class="medium" type="text" maxlength="15" value="##SERVERIP##"></TD></TR>
-			<TR><TD><A>Nice:</A></TD><TD><input name="nice" class="short" type="text" maxlength="3" value="##NICE##"></TD></TR>
+			<TR><TD><A>Nice:</A></TD><TD><input name="nice" class="withunit short" type="text" maxlength="3" value="##NICE##"> (-20..+20, 99 = system default, restart required)</TD></TR>
 			<TR><TD><A>Net prio:</A></TD>
 				<TD>
 					<select name="netprio">
@@ -27,11 +27,11 @@
 						<option value="17" ##NETPRIO17##>17 - IPP=5; DSCP=CS5</option>
 						<option value="18" ##NETPRIO18##>18 - IPP=5; DSCP=EF</option>
 						<option value="19" ##NETPRIO19##>19 - IPP=6; DSCP=CS6</option>
-						<option value="20" ##NETPRIO20##>20 - IPP=7; DSCP=CS7</option>
-					</select>
+						<option value="20" ##NETPRIO20##>20 - IPP=7; DSCP=CS7 (SO_PRIORITY needs CAP_NET_ADMIN)</option>
+					</select> (applies to new sockets / restart required)
 				</TD>
 			</TR>
-			<TR><TD><A>Bind wait:</A></TD><TD><input name="bindwait" class="withunit short" type="text" maxlength="5" value="##BINDWAIT##"> s</TD></TR>
+			<TR><TD><A>Bind wait:</A></TD><TD><input name="bindwait" class="withunit short" type="text" maxlength="5" value="##BINDWAIT##"> s (0 = no retry, restart required)</TD></TR>
 ##TPLLOCALCARDS##
 			<TR><TD><A>Prefer local cards:</A></TD><TD><select name="preferlocalcards"><option value="0">0 - local cards like proxied</option><option value="1" ##PREFERCACHEEX##>1 - prefer cache-ex then local cards</option><option value="2" ##PREFERLOCALCARDS##>2 - prefer local cards above cache-ex</option></select></TD></TR>
 ##TPLUNLOCKPARENTAL##

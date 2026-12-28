@@ -98,7 +98,7 @@ time_t parse_modifiedsince(char *value)
 				break;
 			}
 		}
-		if(day > 0 && day < 32 && month > 0 && year > 0 && year < 9999 && hour > -1 && hour < 24 && minutes > -1 && minutes < 60 && seconds > -1 && seconds < 60)
+		if(day > 0 && day < 32 && month >= 0 && year > 0 && year < 9999 && hour > -1 && hour < 24 && minutes > -1 && minutes < 60 && seconds > -1 && seconds < 60)
 		{
 			struct tm timeinfo;
 			memset(&timeinfo, 0, sizeof(timeinfo));
@@ -123,52 +123,34 @@ static time_t webif_monotonic_sec(void)
 	return t > 0 ? t : 1;
 }
 
-static void webif_random_bytes(uint8_t *buf, size_t len)
-{
-	if(!buf || len == 0) { return; }
-#ifdef WITH_SSL
-	if(RAND_bytes(buf, (int)len) == 1)
-		{ return; }
-#endif
-	int fd = open("/dev/urandom", O_RDONLY);
-	if(fd >= 0)
-	{
-		size_t got = 0;
-		while(got < len)
-		{
-			ssize_t n = read(fd, buf + got, len - got);
-			if(n < 0)
-			{
-				if(errno == EINTR) { continue; }
-				break;
-			}
-			if(n == 0) { break; }
-			got += (size_t)n;
-		}
-		close(fd);
-		if(got == len) { return; }
-	}
-	get_random_bytes(buf, (uint32_t)len);
-}
-
-/* Generates byte_len random bytes encoded as 2*byte_len hex characters + NUL. */
-void webif_random_hex(char *dst, size_t byte_len)
+/* Generates byte_len cryptographic random bytes encoded as 2*byte_len hex characters + NUL. */
+bool webif_random_hex(char *dst, size_t byte_len)
 {
 	uint8_t raw[32];
-	if(!dst) { return; }
-	if(byte_len > sizeof(raw)) { byte_len = sizeof(raw); }
-	webif_random_bytes(raw, byte_len);
+	if(!dst || byte_len == 0 || byte_len > sizeof(raw))
+		{ return false; }
+	if(!get_secure_random_bytes(raw, (uint32_t)byte_len))
+	{
+		dst[0] = '\0';
+		return false;
+	}
 	char_to_hex(raw, (int32_t)byte_len, (uint8_t *)dst);
+	return true;
 }
 
 /* Calculates a new opaque value. Please note that opaque needs to be at least (MD5_DIGEST_LENGTH * 2) + 1 large. */
-void calculate_opaque(IN_ADDR_T addr, char *opaque)
+bool calculate_opaque(IN_ADDR_T addr, char *opaque)
 {
 	char noncetmp[128], randhex[33];
 	uint8_t md5tmp[MD5_DIGEST_LENGTH];
-	webif_random_hex(randhex, 16);
+	if(!webif_random_hex(randhex, 16))
+	{
+		opaque[0] = '\0';
+		return false;
+	}
 	snprintf(noncetmp, sizeof(noncetmp), "%" PRId64 ":%s:%s", (int64_t)webif_monotonic_sec(), cs_inet_ntoa(addr), randhex);
 	char_to_hex(MD5((uint8_t *)noncetmp, cs_strlen(noncetmp), md5tmp), MD5_DIGEST_LENGTH, (uint8_t *)opaque);
+	return true;
 }
 
 void init_noncelocks(void)
@@ -250,25 +232,57 @@ static bool digest_uri_matches(const char *digest_uri, const char *req_uri)
 	if(!digest_uri || !req_uri || !req_uri[0]) { return false; }
 	if(strcmp(digest_uri, req_uri) == 0) { return true; }
 
-	/* Allow RFC 7235 absolute-URI form: http(s)://authority/path[?query] */
+	/* Normalize RFC 7235 absolute-URI form: http(s)://authority/path[?query] */
+	const char *effective_uri = digest_uri;
 	const char *p = NULL;
 	if(strncasecmp(digest_uri, "http://", 7) == 0) { p = digest_uri + 7; }
 	else if(strncasecmp(digest_uri, "https://", 8) == 0) { p = digest_uri + 8; }
 	if(p)
 	{
-		const char *slash = strchr(p, '/');
-		const char *abs_path = slash ? slash : "/";
-		return strcmp(abs_path, req_uri) == 0;
+		const char *cur = p;
+		while(*cur && *cur != '/' && *cur != '?' && *cur != '#') { ++cur; }
+		if(cur == p || *cur == '?' || *cur == '#') { return false; }
+		effective_uri = (*cur == '/') ? cur : "/";
+		if(strcmp(effective_uri, req_uri) == 0) { return true; }
+	}
+
+	/*
+	 * Allow reverse-proxy subpath prefix stripping (e.g. Apache ProxyPass /oscam/ http://localhost:8888/):
+	 * the client signs the external URI ("/oscam/status.html?a=1") while OSCam receives "/status.html?a=1".
+	 * Require an exact suffix match (including full query string) on a '/' segment boundary and a valid
+	 * path-only prefix (no '?', '#', '\\', whitespace, or control chars).
+	 */
+	if(effective_uri[0] == '/' && req_uri[0] == '/')
+	{
+		size_t dlen = cs_strlen(effective_uri);
+		size_t rlen = cs_strlen(req_uri);
+		if(dlen > rlen)
+		{
+			size_t prefix_len = dlen - rlen;
+			if(prefix_len >= 2 && effective_uri[prefix_len - 1] != '/'
+				&& strcmp(effective_uri + prefix_len, req_uri) == 0)
+			{
+				size_t i;
+				for(i = 0; i < prefix_len; ++i)
+				{
+					unsigned char c = (unsigned char)effective_uri[i];
+					if(c <= 0x20 || c >= 0x7f || c == '?' || c == '#' || c == '\\')
+						{ return false; }
+				}
+				return true;
+			}
+		}
 	}
 	return false;
 }
 
-static bool calculate_nonce_ex(const char *nonce, char *result, char *opaque, const IN_ADDR_T *addr, uint32_t nc, bool validate_nc)
+/* Returns 1 if nonce matched, 0 if a fresh/existing-opaque nonce was placed in result, or -1 on CSPRNG failure. */
+static int32_t calculate_nonce_ex(const char *nonce, char *result, char *opaque, const IN_ADDR_T *addr, uint32_t nc, bool validate_nc)
 {
 	struct s_nonce *noncelist, *prev, *foundnonce = NULL, *foundopaque = NULL, *foundexpired = NULL;
 	int32_t bucket = (unsigned char)opaque[0] % AUTHNONCEHASHBUCKETS;
 	time_t now = webif_monotonic_sec();
-	bool matched = false;
+	int32_t rc = 0;
 	uint32_t count = 0;
 	IN_ADDR_T peer_addr;
 	memset(&peer_addr, 0, sizeof(peer_addr));
@@ -314,7 +328,7 @@ static bool calculate_nonce_ex(const char *nonce, char *result, char *opaque, co
 			}
 			memcpy(result, noncelist->nonce, (MD5_DIGEST_LENGTH * 2) + 1);
 			foundnonce = noncelist;
-			matched = true;
+			rc = 1;
 			break;
 		}
 		else if(!noncelist->firstuse && !memcmp(noncelist->opaque, opaque, (MD5_DIGEST_LENGTH * 2) + 1))
@@ -328,29 +342,36 @@ static bool calculate_nonce_ex(const char *nonce, char *result, char *opaque, co
 	{
 		char noncetmp[128], randhex[33];
 		uint8_t md5tmp[MD5_DIGEST_LENGTH];
-		webif_random_hex(randhex, 16);
-		snprintf(noncetmp, sizeof(noncetmp), "%" PRId64 ":%s:%s", (int64_t)now, randhex, noncekey);
-		char_to_hex(MD5((uint8_t *)noncetmp, cs_strlen(noncetmp), md5tmp), MD5_DIGEST_LENGTH, (uint8_t *)result);
-		if(cs_malloc(&noncelist, sizeof(struct s_nonce)))
+		if(!webif_random_hex(randhex, 16))
 		{
-			noncelist->expirationdate = now + AUTHNONCEEXPIRATION;
-			memcpy(noncelist->nonce, result, (MD5_DIGEST_LENGTH * 2) + 1);
-			memcpy(noncelist->opaque, opaque, (MD5_DIGEST_LENGTH * 2) + 1);
-			noncelist->next = nonce_first[bucket];
-			nonce_first[bucket] = noncelist;
+			result[0] = '\0';
+			rc = -1;
 		}
-		/* Enforce bucket cap after prepending if the loop terminated early */
-		uint32_t seen = 0;
-		for(noncelist = nonce_first[bucket], prev = NULL; noncelist; prev = noncelist, noncelist = noncelist->next, ++seen)
+		else
 		{
-			if(seen >= AUTHNONCEMAXPERBUCKET)
+			snprintf(noncetmp, sizeof(noncetmp), "%" PRId64 ":%s:%s", (int64_t)now, randhex, noncekey);
+			char_to_hex(MD5((uint8_t *)noncetmp, cs_strlen(noncetmp), md5tmp), MD5_DIGEST_LENGTH, (uint8_t *)result);
+			if(cs_malloc(&noncelist, sizeof(struct s_nonce)))
 			{
-				if(prev) { prev->next = NULL; }
-				struct s_nonce *tail = noncelist;
-				while(tail->next) { tail = tail->next; }
-				tail->next = foundexpired;
-				foundexpired = noncelist;
-				break;
+				noncelist->expirationdate = now + AUTHNONCEEXPIRATION;
+				memcpy(noncelist->nonce, result, (MD5_DIGEST_LENGTH * 2) + 1);
+				memcpy(noncelist->opaque, opaque, (MD5_DIGEST_LENGTH * 2) + 1);
+				noncelist->next = nonce_first[bucket];
+				nonce_first[bucket] = noncelist;
+			}
+			/* Enforce bucket cap after prepending if the loop terminated early */
+			uint32_t seen = 0;
+			for(noncelist = nonce_first[bucket], prev = NULL; noncelist; prev = noncelist, noncelist = noncelist->next, ++seen)
+			{
+				if(seen >= AUTHNONCEMAXPERBUCKET)
+				{
+					if(prev) { prev->next = NULL; }
+					struct s_nonce *tail = noncelist;
+					while(tail->next) { tail = tail->next; }
+					tail->next = foundexpired;
+					foundexpired = noncelist;
+					break;
+				}
 			}
 		}
 	}
@@ -361,13 +382,13 @@ static bool calculate_nonce_ex(const char *nonce, char *result, char *opaque, co
 		foundexpired = foundexpired->next;
 		NULLFREE(prev);
 	}
-	return matched;
+	return rc;
 }
 
 /* Calculates the currently valid nonce value and copies it to result. Please note that nonce (may be NULL), opaque and result needs to be at least (MD5_DIGEST_LENGTH * 2) + 1 large. */
-void calculate_nonce(char *nonce, char *result, char *opaque)
+bool calculate_nonce(char *nonce, char *result, char *opaque)
 {
-	calculate_nonce_ex(nonce, result, opaque, NULL, 0, false);
+	return calculate_nonce_ex(nonce, result, opaque, NULL, 0, false) >= 0;
 }
 
 static void md5_update_str(MD5_CTX *ctx, const char *s)
@@ -376,7 +397,7 @@ static void md5_update_str(MD5_CTX *ctx, const char *s)
 		{ MD5_Update(ctx, (const unsigned char *)s, (unsigned int)cs_strlen(s)); }
 }
 
-/* Checks if authentication is correct. Returns -1 if not correct, 1 if correct and 2 if nonce isn't valid anymore.
+/* Checks if authentication is correct. Returns 0 if not correct, 1 if correct, 2 if nonce isn't valid anymore, and -1 on internal error (e.g. CSPRNG failure).
    Note that authstring will be modified. */
 int32_t check_auth(char *authstring, char *method, char *path, IN_ADDR_T addr, char *expectednonce, char *opaque)
 {
@@ -478,14 +499,28 @@ int32_t check_auth(char *authstring, char *method, char *path, IN_ADDR_T addr, c
 		{
 			uint32_t nc_val = 0;
 			bool nc_ok = parse_auth_nc(authnc, &nc_val);
-			if(!is_hex_string(opaque, MD5_DIGEST_LENGTH * 2)) { calculate_opaque(addr, opaque); }
-			if(nc_ok && calculate_nonce_ex(authnonce, expectednonce, opaque, &addr, nc_val, true))
+			if(!is_hex_string(opaque, MD5_DIGEST_LENGTH * 2) && !calculate_opaque(addr, opaque))
+			{
+				cs_log("WebIf: CSPRNG failure generating opaque for %s", cs_inet_ntoa(addr));
+				return -1;
+			}
+			int32_t nrc = nc_ok ? calculate_nonce_ex(authnonce, expectednonce, opaque, &addr, nc_val, true) : 0;
+			if(nrc == 1)
 			{
 				authok = 1;
 			}
+			else if(nrc < 0)
+			{
+				cs_log("WebIf: CSPRNG failure generating nonce for %s", cs_inet_ntoa(addr));
+				return -1;
+			}
 			else
 			{
-				if(!nc_ok) { calculate_nonce(NULL, expectednonce, opaque); }
+				if(!nc_ok && !calculate_nonce(NULL, expectednonce, opaque))
+				{
+					cs_log("WebIf: CSPRNG failure generating nonce for %s", cs_inet_ntoa(addr));
+					return -1;
+				}
 				authok = 2;
 				cs_log_dbg(D_TRACE, "WebIf: Received stale header from %s (nonce=%s, expectednonce=%s, opaque=%s).", cs_inet_ntoa(addr), authnonce, expectednonce, opaque);
 			}
@@ -554,7 +589,10 @@ bool webif_write_all(const char *buf, FILE *f, size_t len)
 
 int32_t webif_write(char *buf, FILE *f)
 {
-	return webif_write_raw(buf, f, cs_strlen(buf));
+	size_t len = cs_strlen(buf);
+	if(!webif_write_all(buf, f, len))
+		{ return -1; }
+	return (len > (size_t)INT32_MAX) ? INT32_MAX : (int32_t)len;
 }
 
 int32_t webif_read(char *buf, int32_t num, FILE *f)
@@ -612,7 +650,7 @@ void send_headers(FILE *f, int32_t status, char *title, char *extra, char *mime,
 	webif_buf_appendf(&pos, &rem, "Date: %s\r\n", timebuf);
 	webif_buf_appendf(&pos, &rem, "X-Content-Type-Options: nosniff\r\n");
 	webif_buf_appendf(&pos, &rem, "X-Frame-Options: SAMEORIGIN\r\n");
-	webif_buf_appendf(&pos, &rem, "Referrer-Policy: no-referrer\r\n");
+	webif_buf_appendf(&pos, &rem, "Referrer-Policy: same-origin\r\n");
 
 	if(extra)
 		{ webif_buf_appendf(&pos, &rem, "%s\r\n", extra); }
@@ -639,8 +677,15 @@ void send_headers(FILE *f, int32_t status, char *title, char *extra, char *mime,
 			webif_buf_appendf(&pos, &rem, "ETag: \"%u\"\r\n", checksum == 0 ? 1 : checksum);
 		}
 	}
-	if(*(int8_t *)pthread_getspecific(getkeepalive))
-		{ webif_buf_appendf(&pos, &rem, "Connection: Keep-Alive\r\n"); }
+	struct s_keepalive *ka = (struct s_keepalive *)pthread_getspecific(getkeepalive);
+	if(ka && ka->enabled)
+	{
+		webif_buf_appendf(&pos, &rem, "Connection: Keep-Alive\r\n");
+		if(ka->remaining > 0)
+			{ webif_buf_appendf(&pos, &rem, "Keep-Alive: timeout=%d, max=%d\r\n", WEBIF_KEEPALIVE_TIMEOUT, ka->remaining); }
+		else
+			{ webif_buf_appendf(&pos, &rem, "Keep-Alive: timeout=%d\r\n", WEBIF_KEEPALIVE_TIMEOUT); }
+	}
 	else
 		{ webif_buf_appendf(&pos, &rem, "Connection: close\r\n"); }
 	webif_buf_appendf(&pos, &rem, "\r\n");
@@ -789,13 +834,13 @@ void send_file(FILE *f, char *filename, char *subdir, time_t modifiedheader, uin
 
 	size = cs_strlen(result);
 
-	if((etagheader == 0 && moddate < modifiedheader) || (etagheader > 0 && (uint32_t)crc32(0L, (uint8_t *)result, size) == etagheader))
+	if((etagheader == 0 && modifiedheader > 0 && moddate <= modifiedheader) || (etagheader > 0 && (uint32_t)crc32(0L, (uint8_t *)result, size) == etagheader))
 	{
 		send_header304(f, extraheader);
 	}
 	else
 	{
-		send_headers(f, 200, "OK", NULL, mimetype, 1, size, result, 0);
+		send_headers(f, 200, "OK", extraheader, mimetype, 1, size, result, 0);
 		webif_write(result, f);
 	}
 	if(allocated) { NULLFREE(allocated); }
@@ -812,10 +857,25 @@ void parseParams(struct uriparams *params, char *pch)
 	//value; pch2 points to the beginning of the currently parsed string, pch is the current position
 	int32_t parsemode = 1;
 
+	if(!params || !pch) { return; }
 	pch2 = pch;
 	while(pch[0] != '\0')
 	{
-		if((parsemode == 1 && pch[0] == '=') || (parsemode == -1 && pch[0] == '&'))
+		if(parsemode == 1 && pch[0] == '&')
+		{
+			/* Valueless flag parameter (e.g. ?foo&bar=1): store with empty value */
+			pch[0] = '\0';
+			if(pch2[0] != '\0')
+			{
+				urldecode(pch2);
+				if(params->paramcount >= MAXGETPARAMS) { break; }
+				params->params[params->paramcount] = pch2;
+				params->values[params->paramcount] = pch;
+				++params->paramcount;
+			}
+			pch2 = pch + 1;
+		}
+		else if((parsemode == 1 && pch[0] == '=') || (parsemode == -1 && pch[0] == '&'))
 		{
 			pch[0] = '\0';
 			urldecode(pch2);
@@ -835,11 +895,116 @@ void parseParams(struct uriparams *params, char *pch)
 		++pch;
 	}
 	/* last value wasn't processed in the loop yet... */
-	if(parsemode == -1 && params->paramcount <= MAXGETPARAMS)
+	if(parsemode == -1 && params->paramcount > 0 && params->paramcount <= MAXGETPARAMS)
 	{
 		urldecode(pch2);
 		params->values[params->paramcount - 1] = pch2;
 	}
+}
+
+static void webif_trim_ows(const char *s, const char **out_start, size_t *out_len)
+{
+	const char *p = s;
+	size_t len;
+	if(!p)
+	{
+		*out_start = NULL;
+		*out_len = 0;
+		return;
+	}
+	while(*p == ' ' || *p == '\t') { p++; }
+	len = strlen(p);
+	while(len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) { len--; }
+	*out_start = p;
+	*out_len = len;
+}
+
+static bool webif_authority_valid(const char *s, size_t len)
+{
+	size_t i;
+	if(!s || len == 0) { return false; }
+	for(i = 0; i < len; i++)
+	{
+		unsigned char c = (unsigned char)s[i];
+		if(c <= 0x20 || c >= 0x7f || c == '/' || c == '?' || c == '#' || c == '@')
+			{ return false; }
+	}
+	return true;
+}
+
+static size_t webif_strip_default_port(const char *s, size_t len, const char *port_suffix, size_t suffix_len)
+{
+	size_t prefix_len;
+	if(len <= suffix_len || memcmp(s + len - suffix_len, port_suffix, suffix_len) != 0)
+		{ return len; }
+	prefix_len = len - suffix_len;
+	/* Only strip if bracketed IPv6 ([::1]:80) or no earlier ':' exists in host */
+	if(s[prefix_len - 1] == ']' || memchr(s, ':', prefix_len) == NULL)
+		{ return prefix_len; }
+	return len;
+}
+
+/*
+ * Browser-header CSRF guard (Option A):
+ * - Reject Sec-Fetch-Site: cross-site.
+ * - When Origin is present, reject "null" (unless Sec-Fetch-Site is explicitly
+ *   "same-origin", as Firefox/Safari emit Origin: null under reverse proxies
+ *   setting Referrer-Policy: no-referrer), invalid schemes, or any authority
+ *   that does not match Host (case-insensitively, normalizing default ports).
+ * - Allow requests without browser Origin/Sec-Fetch-Site headers so non-browser
+ *   clients (curl, dashboards, Enigma2 plugins) remain compatible.
+ */
+bool webif_check_csrf_origin(const char *host, const char *origin, const char *fetch_site)
+{
+	const char *fs_start, *or_start, *h_start;
+	size_t fs_len, or_len, h_len;
+
+	webif_trim_ows(fetch_site, &fs_start, &fs_len);
+	if(fs_len == 10 && strncasecmp(fs_start, "cross-site", 10) == 0)
+		{ return false; }
+
+	webif_trim_ows(origin, &or_start, &or_len);
+	if(or_len > 0)
+	{
+		const char *auth;
+		size_t auth_len;
+		const char *def_port;
+		size_t def_port_len;
+
+		if(or_len == 4 && strncasecmp(or_start, "null", 4) == 0)
+			{ return (fs_len == 11 && strncasecmp(fs_start, "same-origin", 11) == 0); }
+
+		if(or_len > 7 && strncasecmp(or_start, "http://", 7) == 0)
+		{
+			auth = or_start + 7;
+			auth_len = or_len - 7;
+			def_port = ":80";
+			def_port_len = 3;
+		}
+		else if(or_len > 8 && strncasecmp(or_start, "https://", 8) == 0)
+		{
+			auth = or_start + 8;
+			auth_len = or_len - 8;
+			def_port = ":443";
+			def_port_len = 4;
+		}
+		else
+		{
+			return false;
+		}
+
+		webif_trim_ows(host, &h_start, &h_len);
+		if(!webif_authority_valid(auth, auth_len) || !webif_authority_valid(h_start, h_len))
+			{ return false; }
+
+		auth_len = webif_strip_default_port(auth, auth_len, def_port, def_port_len);
+		h_len = webif_strip_default_port(h_start, h_len, def_port, def_port_len);
+
+		if(auth_len != h_len || strncasecmp(auth, h_start, auth_len) != 0)
+			{ return false; }
+	}
+
+	return true;
 }
 
 /* Returns the value of the parameter called name or an empty string if it doesn't exist. */
@@ -915,26 +1080,26 @@ int8_t get_stats_linux(const pid_t pid, struct pstat* result)
 	}
 
 	// read values from /proc/pid/stat
-	uint64_t rss;
+	uint64_t rss = 0;
 	if (fscanf(f_pstat, "%*d %*s %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %" SCNd64
 				"%" SCNd64 "%" SCNd64 "%" SCNd64 "%*d %*d %*d %*d %*u %" SCNu64 "%" SCNu64,
 				&result->utime_ticks,&result->stime_ticks,
 				&result->cutime_ticks,&result->cstime_ticks,&result->vsize,
-				&rss) == EOF)
+				&rss) != 6)
 	{
 		fclose(f_pstat);
 		fclose(f_stat);
 		return -1;
 	}
 	fclose(f_pstat);
-	result->rss = rss * getpagesize();
+	result->rss = rss * (uint64_t)getpagesize();
 
 	// read+calc cpu total time from /proc/stat
 	int64_t cpu_time[10] = {0,0,0,0,0,0,0,0,0,0};
 	if (fscanf(f_stat, "%*s %" SCNd64 "%" SCNd64 "%" SCNd64 "%" SCNd64 "%" SCNd64 "%" SCNd64 "%" SCNd64 "%" SCNd64 "%" SCNd64 "%" SCNd64,
 				&cpu_time[0], &cpu_time[1], &cpu_time[2], &cpu_time[3],
 				&cpu_time[4], &cpu_time[5], &cpu_time[6], &cpu_time[7],
-				&cpu_time[8], &cpu_time[9]) == EOF)
+				&cpu_time[8], &cpu_time[9]) < 4)
 	{
 		fclose(f_stat);
 		return -1;
@@ -953,7 +1118,7 @@ int8_t get_stats_linux(const pid_t pid, struct pstat* result)
 	if (fd ) {
 		char line[256];
 		while(fgets(line, sizeof(line), fd)) {
-			if(sscanf(line, "Cached: %" PRId64" \n kB", &meminfo_cached) == 1){
+			if(sscanf(line, "Cached: %" SCNu64 " kB", &meminfo_cached) == 1){
 				break;
 			}
 		}
@@ -978,6 +1143,7 @@ int8_t get_stats_linux(const pid_t pid, struct pstat* result)
 	struct sysinfo info;
 	float shiftfloat = (float)(1 << SI_LOAD_SHIFT);
 	if (!sysinfo(&info)) {
+		uint64_t mem_unit = info.mem_unit ? (uint64_t)info.mem_unit : 1;
 		// processes
 		result->info_procs = info_procs;
 		// cpu load
@@ -985,15 +1151,15 @@ int8_t get_stats_linux(const pid_t pid, struct pstat* result)
 		result->cpu_avg[1] = (float) info.loads[1] / shiftfloat;
 		result->cpu_avg[2] = (float) info.loads[2] / shiftfloat;
 		// meminfo
-		result->mem_total = info.totalram  * info.mem_unit;
-		result->mem_free = info.freeram * info.mem_unit;
+		result->mem_total = (uint64_t)info.totalram * mem_unit;
+		result->mem_free = (uint64_t)info.freeram * mem_unit;
 		result->mem_used = result->mem_total - result->mem_free;
-		result->mem_buff = info.bufferram * info.mem_unit;
+		result->mem_buff = (uint64_t)info.bufferram * mem_unit;
 		result->mem_cached = meminfo_cached * 1024;
 		result->mem_freem = result->mem_free + result->mem_buff + result->mem_cached;
-		result->mem_share = info.sharedram * info.mem_unit;
-		result->mem_total_swap = info.totalswap * info.mem_unit;
-		result->mem_free_swap = info.freeswap * info.mem_unit;
+		result->mem_share = (uint64_t)info.sharedram * mem_unit;
+		result->mem_total_swap = (uint64_t)info.totalswap * mem_unit;
+		result->mem_free_swap = (uint64_t)info.freeswap * mem_unit;
 		result->mem_used_swap = result->mem_total_swap - result->mem_free_swap;
 	}
 
@@ -1013,7 +1179,7 @@ void calc_cpu_usage_pct(struct pstat* cur_usage, struct pstat* last_usage)
 	//time difference between cur_usage/last_usage when created / in sec
 	cur_usage->gone_refresh = comp_timeb(&cur_usage->time_started, &last_usage->time_started)/1000;
 
-	if(cur_usage->gone_refresh < 1){
+	if(cur_usage->gone_refresh < 1 || total_time_diff <= 0.0){
 		//set to N/A since result may provide wrong results (/proc not updated)
 		cur_usage->check_available |= (1 << 9);
 		cur_usage->check_available |= (1 << 10);

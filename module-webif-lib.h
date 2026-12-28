@@ -6,7 +6,6 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <openssl/err.h>
-#include <openssl/rand.h>
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
 #define X509_getm_notBefore X509_get_notBefore
 #define X509_getm_notAfter X509_get_notAfter
@@ -37,6 +36,17 @@
 #define SHUTDOWNREFRESH 30
 /* The expiry of the certificate; 365 days */
 #define CERT_EXPIRY_TIME (60*60*24*365)
+/* Per-request read timeout (in seconds) covering initial and keep-alive request
+ * receipt (including idle wait between requests); also advertised in Keep-Alive. */
+#define WEBIF_KEEPALIVE_TIMEOUT 10
+/* Maximum number of HTTP requests served per keep-alive connection. */
+#define WEBIF_MAX_KEEPALIVE_REQS 100
+
+struct s_keepalive
+{
+	int8_t enabled;
+	int32_t remaining;
+};
 
 struct s_connection
 {
@@ -98,10 +108,10 @@ struct pstat
 };
 
 extern time_t parse_modifiedsince(char *value);
-extern void webif_random_hex(char *dst, size_t byte_len);
-extern void calculate_opaque(IN_ADDR_T addr, char *opaque);
+extern bool webif_random_hex(char *dst, size_t byte_len) MUST_CHECK_RESULT;
+extern bool calculate_opaque(IN_ADDR_T addr, char *opaque) MUST_CHECK_RESULT;
 extern void init_noncelocks(void);
-extern void calculate_nonce(char *nonce, char *result, char *opaque);
+extern bool calculate_nonce(char *nonce, char *result, char *opaque) MUST_CHECK_RESULT;
 extern int32_t check_auth(char *authstring, char *method, char *path, IN_ADDR_T addr, char *expectednonce, char *opaque);
 extern int32_t webif_write_raw(char *buf, FILE *f, int32_t len);
 extern bool webif_write_all(const char *buf, FILE *f, size_t len);
@@ -112,6 +122,7 @@ extern void send_error(FILE *f, int32_t status, char *title, char *extra, char *
 extern void send_error500(FILE *f);
 extern void send_header304(FILE *f, char *extraheader);
 extern void send_file(FILE *f, char *filename, char *subdir, time_t modifiedheader, uint32_t etagheader, char *extraheader);
+extern bool webif_check_csrf_origin(const char *host, const char *origin, const char *fetch_site);
 extern void urldecode(char *s);
 extern void parseParams(struct uriparams *params, char *pch);
 extern char *getParam(struct uriparams *params, char *name);

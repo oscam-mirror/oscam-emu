@@ -11,8 +11,8 @@ SYNOPSIS
 
 DESCRIPTIONS
    The [global] section
-       nice = -20..+20
-	  system priority, default:99
+       nice = -20..+20|99
+	  system priority (99 = do not change system priority; applied at startup, restart required), default:99
 
        pidfile = filename
 	  set PID file, default:none
@@ -156,12 +156,13 @@ DESCRIPTIONS
 	  bind service to specified IP address, default:none
 
        bindwait = seconds
-	  value to wait for bind request to complete, default:120
+	  seconds to retry if a listener bind request fails transiently (0 = try once without retrying; applied at startup, restart required; valid: 0..99999), default:120
 
        netprio = 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20
 	  value for network priority:
-	  IPP value will be applied to SO_PRIORITY (system internal prioritization)
-	  DSCP value will be applied to IP_TOS/IPV6_TCLASS (the TOS field in the IP packet header)
+	  IPP value will be applied to SO_PRIORITY (system internal prioritization; Linux only, IPP=7 requires CAP_NET_ADMIN)
+	  DSCP value will be applied to IP_TOS/IPV6_TCLASS (the TOS/Traffic Class field in the IP packet header)
+	  Applies to newly created sockets (restart or reconnect required for existing connections)
 
 	    0 = IPP=0; DSCP=CS0 (default)
 	    1 = IPP=1; DSCP=CS1

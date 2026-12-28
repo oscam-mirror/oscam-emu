@@ -311,7 +311,24 @@ void chk_services(char *labels, SIDTABS *sidtabs)
 	sidtabs->no = newsidno;
 }
 
-void chk_ftab(char *value, FTAB *ftab)
+static bool parse_ftab_plain_caid(char *caid_ptr, uint16_t *out_caid)
+{
+	size_t len = cs_strlen(trim(caid_ptr));
+	if(!len || len > 4)
+		{ return false; }
+
+	errno = 0;
+	uint32_t caid = a2i(caid_ptr, 2);
+	if(!caid || caid > 0xFFFF || errno == EINVAL)
+	{
+		errno = 0;
+		return false;
+	}
+	*out_caid = (uint16_t)caid;
+	return true;
+}
+
+void chk_ftab_ex(char *value, FTAB *ftab, uint32_t flags)
 {
 	ftab_clear(ftab);
 	char *ptr1, *saveptr1 = NULL;
@@ -322,7 +339,25 @@ void chk_ftab(char *value, FTAB *ftab)
 		memset(&d, 0, sizeof(d));
 		char *caid_end_ptr = strchr(ptr1, ':'); // caid_end_ptr + 1 -> headers
 		if(!caid_end_ptr)
+		{
+			if(!(flags & CHK_FTAB_ALLOW_CAID))
+				{ continue; }
+			if(flags & CHK_FTAB_COMMA_CAIDS)
+			{
+				char *caid_ptr, *savecaid_ptr = NULL;
+				for(caid_ptr = strtok_r(ptr1, ",", &savecaid_ptr); caid_ptr; caid_ptr = strtok_r(NULL, ",", &savecaid_ptr))
+				{
+					memset(&d, 0, sizeof(d));
+					if(parse_ftab_plain_caid(caid_ptr, &d.caid))
+						{ ftab_add(ftab, &d); }
+				}
+			}
+			else if(parse_ftab_plain_caid(ptr1, &d.caid))
+			{
+				ftab_add(ftab, &d);
+			}
 			continue;
+		}
 		caid_end_ptr[0] = '\0';
 		d.caid = a2i(ptr1, 4);
 		if (!d.caid || errno == EINVAL)
@@ -345,6 +380,11 @@ void chk_ftab(char *value, FTAB *ftab)
 		if (d.nprids)
 			ftab_add(ftab, &d);
 	}
+}
+
+void chk_ftab(char *value, FTAB *ftab)
+{
+	chk_ftab_ex(value, ftab, 0);
 }
 
 void chk_cltab(char *classasc, CLASSTAB *clstab)

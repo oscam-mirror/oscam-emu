@@ -45,7 +45,7 @@ static uint8_t (*dvbcsa_get_ecm_table_fn)(void) = NULL;
 
 static uint8_t stream_server_mutex_init = 0;
 static pthread_mutex_t stream_server_mutex;
-static int32_t glistenfd, mod_idx, gconncount = 0, gconnfd[STREAM_SERVER_MAX_CONNECTIONS], stream_resptime[STREAM_SERVER_MAX_CONNECTIONS];
+static int32_t glistenfd = -1, mod_idx, gconncount = 0, gconnfd[STREAM_SERVER_MAX_CONNECTIONS], stream_resptime[STREAM_SERVER_MAX_CONNECTIONS];
 static char ecm_src[STREAM_SERVER_MAX_CONNECTIONS][9];
 static IN_ADDR_T client_ip[STREAM_SERVER_MAX_CONNECTIONS], stream_host_ip[STREAM_SERVER_MAX_CONNECTIONS];
 #ifdef WITH_EMU
@@ -80,9 +80,13 @@ static int32_t gRadegastFd = 0;
 static bool connect_to_radegast(void)
 {
 	struct SOCKADDR cservaddr;
+	socklen_t cservaddr_len = cs_sockaddr(&cservaddr, &cfg.rad_srvip, (uint16_t)cfg.rad_port);
+
+	if (!cservaddr_len)
+		{ return false; }
 
 	if (gRadegastFd == 0)
-		{ gRadegastFd = socket(DEFAULT_AF, SOCK_STREAM, 0); }
+		{ gRadegastFd = cs_socket(SOCK_STREAM, 0); }
 
 	if (gRadegastFd < 0)
 	{
@@ -93,12 +97,7 @@ static bool connect_to_radegast(void)
 	int32_t flags = fcntl(gRadegastFd, F_GETFL);
 	fcntl(gRadegastFd, F_SETFL, flags | O_NONBLOCK);
 
-	bzero(&cservaddr, sizeof(cservaddr));
-	SIN_GET_FAMILY(cservaddr) = DEFAULT_AF;
-	SIN_GET_PORT(cservaddr) = htons(cfg.rad_port);
-	SIN_GET_ADDR(cservaddr) = cfg.rad_srvip;
-
-	if (connect(gRadegastFd, (struct sockaddr *)&cservaddr, sizeof(cservaddr)) == -1)
+	if (connect(gRadegastFd, (struct sockaddr *)&cservaddr, cservaddr_len) == -1)
 		{ return false; }
 
 	return true;
@@ -106,8 +105,11 @@ static bool connect_to_radegast(void)
 
 static void close_radegast_connection(void)
 {
-	close(gRadegastFd);
-	gRadegastFd = 0;
+	if (gRadegastFd > 0)
+	{
+		close(gRadegastFd);
+		gRadegastFd = 0;
+	}
 }
 
 static bool send_to_radegast(uint8_t* data, int len)
@@ -138,6 +140,8 @@ static void radegast_client_ecm(stream_client_data *cdata)
 	{
 		cs_log("HTTP stream including ECM header. Connecting radegast server to parse ECM data");
 		connect_to_radegast();
+		if (gRadegastFd <= 0)
+			{ return; }
 	}
 
 	packet_len = header_len + payload_static_len + section_length;
@@ -1433,7 +1437,7 @@ static int32_t connect_to_stream(char *http_buf, int32_t http_buf_len, char *str
 	struct utsname buffer; uname(&buffer);
 	int32_t streamfd, status;
 
-	if ((streamfd = socket(DEFAULT_AF, SOCK_STREAM, 0)) == -1)
+	if ((streamfd = cs_socket(SOCK_STREAM, 0)) == -1)
 		{ return streamfd; }
 
 	struct timeval tv;
@@ -1446,17 +1450,17 @@ static int32_t connect_to_stream(char *http_buf, int32_t http_buf_len, char *str
 		return -1;
 	}
 
-	bzero(&cservaddr, sizeof(cservaddr));
-	SIN_GET_FAMILY(cservaddr) = DEFAULT_AF;
-	SIN_GET_PORT(cservaddr) = htons(cfg.stream_source_port);
+	set_null_ip(in_addr);
 	cs_resolve(stream_source_host, in_addr, NULL, NULL);
-	SIN_GET_ADDR(cservaddr) = *in_addr;
+	socklen_t cservaddr_len = IP_ISSET(*in_addr)
+		? cs_sockaddr(&cservaddr, in_addr, (uint16_t)cfg.stream_source_port)
+		: 0;
 
-	if ((status = connect(streamfd, (struct sockaddr *)&cservaddr, sizeof(cservaddr))) == -1)
+	if (!cservaddr_len || connect(streamfd, (struct sockaddr *)&cservaddr, cservaddr_len) == -1)
 	{
 		cs_log("WARNING: Connect to stream source port %d failed.", cfg.stream_source_port);
 		close(streamfd);
-		return status;
+		return -1;
 	}
 
 	snprintf(http_buf, http_buf_len,
@@ -1935,13 +1939,10 @@ static void *stream_client_handler(void *arg)
 
 static void *stream_server(void)
 {
-#ifdef IPV6SUPPORT
-	struct sockaddr_in6 servaddr, cliaddr;
-#else
-	struct sockaddr_in servaddr, cliaddr;
-#endif
+	struct SOCKADDR servaddr, cliaddr;
+	socklen_t servaddr_len;
 	socklen_t clilen;
-	int32_t connfd, reuse = 1, i;
+	int32_t listenfd = -1, connfd, reuse = 1, i;
 	int8_t connaccepted;
 	stream_client_conn_data *conndata;
 
@@ -1994,49 +1995,50 @@ static void *stream_server(void)
 		{
 			gconnfd[i] = -1;
 		}
-#ifdef IPV6SUPPORT
-		if ((glistenfd = socket(AF_INET6, SOCK_STREAM, 0)) == -1)
+		if ((listenfd = cs_socket(SOCK_STREAM, 0)) == -1)
 		{
 			cs_log("ERROR: cannot create stream server socket! (errno=%d %s)", errno, strerror(errno));
 			break;
 		}
 
-		bzero(&servaddr,sizeof(servaddr));
-		servaddr.sin6_family = AF_INET6;
-		servaddr.sin6_addr = in6addr_any;
-		servaddr.sin6_port = htons(cfg.stream_relay_port);
-#else
-		if ((glistenfd = socket(AF_INET, SOCK_STREAM, 0)) == -1)
+		IN_ADDR_T any_ip = get_null_ip();
+		servaddr_len = cs_sockaddr(&servaddr, &any_ip, (uint16_t)cfg.stream_relay_port);
+		setsockopt(listenfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+		if (bind_with_wait(listenfd, (struct sockaddr *)&servaddr, servaddr_len, "Stream Relay") < 0)
 		{
-			cs_log("ERROR: cannot create stream server socket! (errno=%d %s)", errno, strerror(errno));
+			if (!exit_oscam)
+				{ cs_log("ERROR: cannot bind to stream server socket! (errno=%d %s)", errno, strerror(errno)); }
+			close(listenfd);
+			listenfd = -1;
 			break;
 		}
 
-		bzero(&servaddr,sizeof(servaddr));
-		servaddr.sin_family = AF_INET;
-		servaddr.sin_addr.s_addr = htonl(INADDR_ANY);
-		servaddr.sin_port = htons(cfg.stream_relay_port);
-#endif
-		setsockopt(glistenfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
-		if (bind(glistenfd,(struct sockaddr *)&servaddr, sizeof(servaddr)) == -1)
-		{
-			cs_log("ERROR: cannot bind to stream server socket! (errno=%d %s)", errno, strerror(errno));
-			break;
-		}
-
-		if (listen(glistenfd, 3) == -1)
+		if (listen(listenfd, 3) == -1)
 		{
 			cs_log("ERROR: cannot listen to stream server socket! (errno=%d %s)", errno, strerror(errno));
+			close(listenfd);
+			listenfd = -1;
 			break;
 		}
 
-		cs_log("Stream Relay server initialized. ip=%s port=%d", cs_inet_ntoa(SIN_GET_ADDR(servaddr)), ntohs(SIN_GET_PORT(servaddr)));
+		if (exit_oscam)
+		{
+			close(listenfd);
+			listenfd = -1;
+			break;
+		}
+
+		SAFE_MUTEX_LOCK(&stream_server_mutex);
+		glistenfd = listenfd;
+		SAFE_MUTEX_UNLOCK(&stream_server_mutex);
+
+		cs_log("Stream Relay server initialized. ip=%s port=%d", cs_inet_ntoa(cs_sockaddr_ip(&servaddr)), ntohs(SIN_GET_PORT(servaddr)));
 
 		while (!exit_oscam)
 		{
 			clilen = sizeof(cliaddr);
-			if ((connfd = accept(glistenfd,(struct sockaddr *)&cliaddr, &clilen)) == -1)
+			if ((connfd = accept(listenfd,(struct sockaddr *)&cliaddr, &clilen)) == -1)
 			{
 				cs_log("ERROR: Calling accept() failed! (errno=%d %s)", errno, strerror(errno));
 				break;
@@ -2060,7 +2062,7 @@ static void *stream_server(void)
 
 							conndata->connfd = connfd;
 							conndata->connid = i;
-							client_ip[i] = SIN_GET_ADDR(cliaddr);
+							client_ip[i] = cs_sockaddr_ip(&cliaddr);
 							client_port[i] = ntohs(SIN_GET_PORT(cliaddr));
 							break;
 						}
@@ -2088,8 +2090,13 @@ static void *stream_server(void)
 		}
 	} while (0);
 
+	SAFE_MUTEX_LOCK(&stream_server_mutex);
 	if (glistenfd >= 0)
-		{ close(glistenfd); }
+	{
+		close(glistenfd);
+		glistenfd = -1;
+	}
+	SAFE_MUTEX_UNLOCK(&stream_server_mutex);
 	return NULL;
 }
 
@@ -2203,16 +2210,18 @@ void stop_stream_server(void)
 	}
 
 	gconncount = 0;
+	int32_t listenfd = glistenfd;
+	glistenfd = -1;
 	SAFE_MUTEX_UNLOCK(&stream_server_mutex);
 
 #ifdef MODULE_RADEGAST
 	close_radegast_connection();
 #endif
 
-	if (glistenfd >= 0)
+	if (listenfd >= 0)
 	{
-		shutdown(glistenfd, 2);
-		close(glistenfd);
+		shutdown(listenfd, 2);
+		close(listenfd);
 	}
 
 	NULLFREE(stream_source_auth);

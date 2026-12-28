@@ -24,7 +24,6 @@ CONFIG_WITH_LB=y
 # CONFIG_CW_CYCLE_CHECK=n
 # CONFIG_LCDSUPPORT=n
 # CONFIG_LEDSUPPORT=n
-# CONFIG_CLOCKFIX=n
 # CONFIG_IPV6SUPPORT=n
 # CONFIG_WITH_ARM_NEON=n
 # CONFIG_WITH_SIGNING=n
@@ -521,7 +520,6 @@ menu_addons() {
 		CW_CYCLE_CHECK		"CW Cycle Check"								$(check_test "CW_CYCLE_CHECK") \
 		LCDSUPPORT			"LCD support"									$(check_test "LCDSUPPORT") \
 		LEDSUPPORT			"LED support"									$(check_test "LEDSUPPORT") \
-		CLOCKFIX			"Clockfix (disable on old systems!)"			$(check_test "CLOCKFIX") \
 		IPV6SUPPORT			"IPv6 support (experimental)"					$(check_test "IPV6SUPPORT") \
 		WITH_ARM_NEON		"ARM NEON (SIMD/MPE) support"					$(check_test "WITH_ARM_NEON") \
 		WITH_SIGNING		"Binary signing with X.509 certificate"			$(check_test "WITH_SIGNING") \

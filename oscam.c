@@ -185,25 +185,32 @@ static void show_usage(void)
 	printf(" -I, --syslog-ident <ident> | Set syslog ident. Default: oscam\n");
 	printf(" -S, --show-sensitive    | Do not filter sensitive info (card serials, boxids)\n");
 	printf("                         . from the logs.\n");
-	printf(" -d, --debug <level>     | Set debug level mask used for logging:\n");
-	printf("                         .     0 - No extra debugging (default).\n");
-	printf("                         .     1 - Detailed error messages.\n");
-	printf("                         .     2 - ATR parsing info, ECM, EMM and CW dumps.\n");
-	printf("                         .     4 - Traffic from/to the reader.\n");
-	printf("                         .     8 - Traffic from/to the clients.\n");
-	printf("                         .    16 - Traffic to the reader-device on IFD layer.\n");
-	printf("                         .    32 - Traffic to the reader-device on I/O layer.\n");
-	printf("                         .    64 - EMM logging.\n");
-	printf("                         .   128 - DVBAPI logging.\n");
-	printf("                         .   256 - Loadbalancer logging.\n");
-	printf("                         .   512 - CACHEEX logging.\n");
-	printf("                         .  1024 - Client ECM logging.\n");
-	printf("                         .  2048 - CSP logging.\n");
-	printf("                         .  4096 - CWC logging.\n");
+	if(config_enabled(WITH_DEBUG))
+	{
+		printf(" -d, --debug <level>     | Set debug level mask used for logging:\n");
+		printf("                         .     0 - No extra debugging (default).\n");
+		printf("                         .     1 - Detailed error messages.\n");
+		printf("                         .     2 - ATR parsing info, ECM, EMM and CW dumps.\n");
+		printf("                         .     4 - Traffic from/to the reader.\n");
+		printf("                         .     8 - Traffic from/to the clients.\n");
+		printf("                         .    16 - Traffic to the reader-device on IFD layer.\n");
+		printf("                         .    32 - Traffic to the reader-device on I/O layer.\n");
+		printf("                         .    64 - EMM logging.\n");
+		printf("                         .   128 - DVBAPI logging.\n");
+		printf("                         .   256 - Loadbalancer logging.\n");
+		printf("                         .   512 - CACHEEX logging.\n");
+		printf("                         .  1024 - Client ECM logging.\n");
+		printf("                         .  2048 - CSP logging.\n");
+		printf("                         .  4096 - CWC logging.\n");
 #ifdef CS_CACHEEX_AIO
-	printf("                         .  8192 - CW Cache logging.\n");
+		printf("                         .  8192 - CW Cache logging.\n");
 #endif
-	printf("                         . 65535 - Debug all.\n");
+		printf("                         . 65535 - Debug all.\n");
+	}
+	else
+	{
+		printf(" -d, --debug <level>     | Debug support not compiled in (ignored).\n");
+	}
 	printf("\n Settings:\n");
 	printf(" -p, --pending-ecm <num> | Set the maximum number of pending ECM packets.\n");
 	printf("                         . Default: 32 Max: 4096\n");
@@ -289,7 +296,12 @@ static void parse_cmdline_params(int argc, char **argv)
 			cs_strncpy(cs_confdir, optarg, sizeof(cs_confdir));
 			break;
 		case 'd': // --debug
+#ifdef WITH_DEBUG
 			cs_dblevel = atoi(optarg);
+#else
+			if(atoi(optarg) != 0)
+				{ fprintf(stderr, "WARNING: Debug Support not compiled in, ignoring -d/--debug.\n"); }
+#endif
 			break;
 		case 'g': // --gcollect
 			gbdb = atoi(optarg);
@@ -450,7 +462,6 @@ static void write_versionfile(bool use_stdout)
 	write_conf(CW_CYCLE_CHECK, "CW Cycle Check support");
 	write_conf(LCDSUPPORT, "LCD support");
 	write_conf(LEDSUPPORT, "LED support");
-	write_conf(CLOCKFIX, "Clockfix with realtime clock");
 	write_conf(IPV6SUPPORT, "IPv6 support");
 #if defined(__arm__) || defined(__aarch64__)
 	write_conf(WITH_ARM_NEON, "ARM NEON (SIMD/MPE) support");
@@ -618,6 +629,7 @@ static void cs_dummy(void)
 	return;
 }
 
+#ifdef WITH_DEBUG
 /* Switch debuglevel forward one step (called when receiving SIGUSR1). */
 static void cs_debug_level(void)
 {
@@ -638,6 +650,7 @@ static void cs_debug_level(void)
 
 	cs_log("debug_level=%d", cs_dblevel);
 }
+#endif
 
 /**
  * write stacktrace to oscam.crash. file is always appended
@@ -774,7 +787,11 @@ static void init_signal(void)
 	set_signal_handler(SIGPIPE, 0, cs_dummy);
 	set_signal_handler(SIGALRM, 0, cs_dummy);
 	set_signal_handler(SIGHUP, 1, cs_reload_config);
+#ifdef WITH_DEBUG
 	set_signal_handler(SIGUSR1, 1, cs_debug_level);
+#else
+	set_signal_handler(SIGUSR1, 1, cs_dummy);
+#endif
 	set_signal_handler(SIGUSR2, 1, cs_card_info);
 	set_signal_handler(OSCAM_SIGNAL_WAKEUP, 0, cs_dummy);
 
@@ -973,6 +990,95 @@ bool boxtype_is(const char *boxtype)
 bool boxname_is(const char *boxname)
 {
 	return strcasecmp(boxname_get(), boxname) == 0;
+}
+
+#ifdef __CYGWIN__
+#include <windows.h>
+#else
+#include <sys/resource.h> // for setpriority
+#endif
+
+static int8_t nice_init_status = 0; // 0 = skipped, 1 = applied, -1 = failed
+#ifndef __CYGWIN__
+static int nice_init_err = 0;
+#else
+static unsigned long nice_init_err = 0;
+#endif
+
+static void init_nice(void)
+{
+	nice_init_status = 0;
+	nice_init_err = 0;
+	if(cfg.nice < -20 || cfg.nice > 20)
+	{
+		cfg.nice = DEFAULT_NICE;
+		return;
+	}
+#ifndef __CYGWIN__
+	errno = 0;
+	if(setpriority(PRIO_PROCESS, 0, cfg.nice) != 0)
+	{
+		nice_init_err = errno;
+		nice_init_status = -1;
+	}
+	else
+	{
+		nice_init_status = 1;
+	}
+#else
+	HANDLE WinId;
+	uint32_t wprio;
+	switch((cfg.nice + 20) / 10)
+	{
+	case 0:
+		wprio = REALTIME_PRIORITY_CLASS;
+		break;
+	case 1:
+		wprio = HIGH_PRIORITY_CLASS;
+		break;
+	case 2:
+		wprio = NORMAL_PRIORITY_CLASS;
+		break;
+	default:
+		wprio = IDLE_PRIORITY_CLASS;
+		break;
+	}
+	WinId = GetCurrentProcess();
+	if(!SetPriorityClass(WinId, wprio))
+	{
+		nice_init_err = (unsigned long)GetLastError();
+		nice_init_status = -1;
+	}
+	else
+	{
+		nice_init_status = 1;
+	}
+#endif
+}
+
+static void init_nice_log(void)
+{
+	if(nice_init_status == 0)
+		{ return; }
+#ifndef __CYGWIN__
+	if(nice_init_status < 0)
+	{
+		cs_log("WARNING: Failed to set nice level to %d (errno=%d %s)", cfg.nice, nice_init_err, strerror(nice_init_err));
+	}
+	else
+	{
+		cs_log("Set nice level to %d", cfg.nice);
+	}
+#else
+	if(nice_init_status < 0)
+	{
+		cs_log("WARNING: Failed to set process priority class for nice=%d (error=%lu)", cfg.nice, nice_init_err);
+	}
+	else
+	{
+		cs_log("Set process priority class for nice=%d", cfg.nice);
+	}
+#endif
 }
 
 /* Checks if the date of the system is correct and waits if necessary. */
@@ -1409,6 +1515,8 @@ static void *reader_check(void)
 			if(!cl->thread_active)
 				{ client_check_status(cl); }
 		}
+		uint64_t *restart_ids = NULL;
+		int32_t restart_count = 0, restart_cap = 0;
 		cs_readlock(__func__, &readerlist_lock);
 		for(rdr = first_active_reader; rdr; rdr = rdr->next)
 		{
@@ -1416,12 +1524,37 @@ static void *reader_check(void)
 			{
 				cl = rdr->client;
 				if(!cl || cl->kill)
-					{ restart_cardreader(rdr, 0); }
+				{
+					uint64_t rid = reader_cleanup_get_id(rdr);
+					if(rid)
+					{
+						if(restart_count == restart_cap)
+						{
+							int32_t new_cap = restart_cap ? restart_cap * 2 : 8;
+							uint64_t *tmp = realloc(restart_ids, (size_t)new_cap * sizeof(*tmp));
+							if(tmp)
+							{
+								restart_ids = tmp;
+								restart_cap = new_cap;
+							}
+						}
+						if(restart_count < restart_cap)
+						{
+							restart_ids[restart_count++] = rid;
+						}
+					}
+				}
 				else if(!cl->thread_active)
 					{ client_check_status(cl); }
 			}
 		}
 		cs_readunlock(__func__, &readerlist_lock);
+		int32_t i;
+		for(i = 0; i < restart_count; i++)
+		{
+			restart_cardreader_by_id(restart_ids[i]);
+		}
+		NULLFREE(restart_ids);
 		sleepms_on_cond(__func__, &reader_check_sleep_cond_mutex, &reader_check_sleep_cond, 1000);
 	}
 	return NULL;
@@ -1826,11 +1959,13 @@ int32_t main(int32_t argc, char *argv[])
 	init_cache();
 	cacheex_init_hitcache();
 	init_config();
+	init_nice();
 #ifdef CS_CACHEEX_AIO
 	init_cw_cache();
 	init_ecm_cache();
 #endif
 	cs_init_log();
+	init_nice_log();
 	init_machine_info();
 	init_check();
 	if(!oscam_pidfile && cfg.pidfile)

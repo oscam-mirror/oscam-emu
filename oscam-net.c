@@ -285,11 +285,11 @@ void cs_getIPv6fromHost(const char *hostname, struct in6_addr *addr, struct sock
 {
 	uint32_t ipv4addr = 0;
 	uint8_t ipv6_found = 0;
-	struct addrinfo hints, *res = NULL;
+	struct addrinfo hints, *res = NULL, *ai;
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_socktype = SOCK_STREAM;
 
-	if (forceV4)
+	if (forceV4 || !cs_ipv6_available())
 	{
 		hints.ai_family = AF_INET;
 	}
@@ -306,28 +306,23 @@ void cs_getIPv6fromHost(const char *hostname, struct in6_addr *addr, struct sock
 	}
 	else
 	{
-		while (res)
+		// walk the list with its own pointer: res must stay the head for freeaddrinfo()
+		for(ai = res; ai; ai = ai->ai_next)
 		{
 			if ((!forceV4 && !ipv6_found) || (forceV4))
 			{
-				ipv4addr = ((struct sockaddr_in *)(res->ai_addr))->sin_addr.s_addr;
-				if(res->ai_family == AF_INET)
+				ipv4addr = ((struct sockaddr_in *)(ai->ai_addr))->sin_addr.s_addr;
+				if(ai->ai_family == AF_INET)
 					{ cs_in6addr_ipv4map(addr, ipv4addr); }
 				else
 				{
-					IP_ASSIGN(*addr, SIN_GET_ADDR(*res->ai_addr));
+					IP_ASSIGN(*addr, SIN_GET_ADDR(*ai->ai_addr));
 					ipv6_found = 1;
 				}
 				if(sa)
-					{ memcpy(sa, res->ai_addr, res->ai_addrlen); }
+					{ memcpy(sa, ai->ai_addr, ai->ai_addrlen); }
 				if(sa_len)
-					{ *sa_len = res->ai_addrlen; }
-
-				res = res->ai_next;
-			}
-			else
-			{
-				res = res->ai_next;
+					{ *sa_len = ai->ai_addrlen; }
 			}
 		}
 	}
@@ -337,163 +332,124 @@ void cs_getIPv6fromHost(const char *hostname, struct in6_addr *addr, struct sock
 }
 #endif
 
+#if defined(IPV6SUPPORT) && defined(__linux__) && !defined(IPV6_V6ONLY)
+// azbox toolchain do not have this define
+#define IPV6_V6ONLY 26
+#endif
+
+#if defined(IP_TOS) || (defined(IPV6SUPPORT) && defined(IPV6_TCLASS))
+static int get_socket_family(int fd)
+{
+#ifdef SO_DOMAIN
+	int family = AF_UNSPEC;
+	socklen_t length = sizeof(family);
+	if(getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &length) == 0)
+		{ return family; }
+#endif
+	struct sockaddr_storage ss;
+	socklen_t ss_len = sizeof(ss);
+	memset(&ss, 0, sizeof(ss));
+	if(getsockname(fd, (struct sockaddr *)&ss, &ss_len) == 0)
+		{ return ss.ss_family; }
+	return AF_UNSPEC;
+}
+#endif
+
 int set_socket_priority(int fd, int priority)
 {
-#if defined(IP_TOS) || defined(SO_PRIORITY)
-	if (priority == 0) { return -1; } // default value, therefore leave it untouched (IPP=0; DSCP=CS0)
+#if defined(IP_TOS) || (defined(IPV6SUPPORT) && defined(IPV6_TCLASS)) || defined(SO_PRIORITY)
+	static const struct
+	{
+		int cos;
+		int tos;
+	} netprio_map[] =
+	{
+		{ 1, 0x20 }, //  1: IPP=1; DSCP=CS1
+		{ 1, 0x28 }, //  2: IPP=1; DSCP=AF11
+		{ 1, 0x30 }, //  3: IPP=1; DSCP=AF12
+		{ 1, 0x38 }, //  4: IPP=1; DSCP=AF13
+		{ 2, 0x40 }, //  5: IPP=2; DSCP=CS2
+		{ 2, 0x48 }, //  6: IPP=2; DSCP=AF21
+		{ 2, 0x50 }, //  7: IPP=2; DSCP=AF22
+		{ 2, 0x58 }, //  8: IPP=2; DSCP=AF23
+		{ 3, 0x60 }, //  9: IPP=3; DSCP=CS3
+		{ 3, 0x68 }, // 10: IPP=3; DSCP=AF31
+		{ 3, 0x70 }, // 11: IPP=3; DSCP=AF32
+		{ 3, 0x78 }, // 12: IPP=3; DSCP=AF33
+		{ 4, 0x80 }, // 13: IPP=4; DSCP=CS4
+		{ 4, 0x88 }, // 14: IPP=4; DSCP=AF41
+		{ 4, 0x90 }, // 15: IPP=4; DSCP=AF42
+		{ 4, 0x98 }, // 16: IPP=4; DSCP=AF43
+		{ 5, 0xa0 }, // 17: IPP=5; DSCP=CS5
+		{ 5, 0xb8 }, // 18: IPP=5; DSCP=EF
+		{ 6, 0xc0 }, // 19: IPP=6; DSCP=CS6
+		{ 7, 0xe0 }, // 20: IPP=7; DSCP=CS7
+	};
+
+	if(priority < 1 || priority > (int)ARRAY_SIZE(netprio_map))
+		{ return -1; } // 0 (default) or out-of-range: leave untouched (IPP=0; DSCP=CS0)
 
 	int ret = 0;
-	int cos __attribute__ ((unused)) = 0;
-	int tos __attribute__ ((unused)) = 0x00;
+	int cos __attribute__ ((unused)) = netprio_map[priority - 1].cos;
+	int tos __attribute__ ((unused)) = netprio_map[priority - 1].tos;
 
-	switch(priority)
-	{
-		case 1: // IPP=1; DSCP=CS1
-			cos = 1;
-			tos = 0x20;
-			break;
-
-		case 2: // IPP=1; DSCP=AF11
-			cos = 1;
-			tos = 0x28;
-			break;
-
-		case 3: // IPP=1; DSCP=AF12
-			cos = 1;
-			tos = 0x30;
-			break;
-
-		case 4: // IPP=1; DSCP=AF13
-			cos = 1;
-			tos = 0x38;
-			break;
-
-		case 5: // IPP=2; DSCP=CS2
-			cos = 2;
-			tos = 0x40;
-			break;
-
-		case 6: // IPP=2; DSCP=AF21
-			cos = 2;
-			tos = 0x48;
-			break;
-
-		case 7: // IPP=2; DSCP=AF22
-			cos = 2;
-			tos = 0x50;
-			break;
-
-		case 8: // IPP=2; DSCP=AF23
-			cos = 2;
-			tos = 0x58;
-			break;
-
-		case 9: // IPP=3; DSCP=CS3
-			cos = 3;
-			tos = 0x60;
-			break;
-
-		case 10: // IPP=3; DSCP=AF31
-			cos = 3;
-			tos = 0x68;
-			break;
-
-		case 11: // IPP=3; DSCP=AF32
-			cos = 3;
-			tos = 0x70;
-			break;
-
-		case 12: // IPP=3; DSCP=AF33
-			cos = 3;
-			tos = 0x78;
-			break;
-
-		case 13: // IPP=4; DSCP=CS4
-			cos = 4;
-			tos = 0x80;
-			break;
-
-		case 14: // IPP=4; DSCP=AF41
-			cos = 4;
-			tos = 0x88;
-			break;
-
-		case 15: // IPP=4; DSCP=AF42
-			cos = 4;
-			tos = 0x90;
-			break;
-
-		case 16: // IPP=4; DSCP=AF43
-			cos = 4;
-			tos = 0x98;
-			break;
-
-		case 17: // IPP=5; DSCP=CS5
-			cos = 5;
-			tos = 0xa0;
-			break;
-
-		case 18: // IPP=5; DSCP=EF
-			cos = 5;
-			tos = 0xb8;
-			break;
-
-		case 19: // IPP=6; DSCP=CS6
-			cos = 6;
-			tos = 0xc0;
-			break;
-
-		case 20: // IPP=7; DSCP=CS7
-			cos = 7;
-			tos = 0xe0;
-			break;
-	}
-
-#ifdef IP_TOS
-	if (setsockopt(fd, IPPROTO_IP, IP_TOS, (void *)&tos, sizeof(tos)) < 0)
-	{
-		cs_log("Setting IP_TOS failed, errno=%d, %s", errno, strerror(errno));
-	}
-	else
-	{
-		ret = ret ^ 0x01;
-	}
+#if defined(IP_TOS) || (defined(IPV6SUPPORT) && defined(IPV6_TCLASS))
+	int family = get_socket_family(fd);
+#endif
 
 #if defined(IPV6SUPPORT) && defined(IPV6_TCLASS)
-	int32_t family = 0;
-	socklen_t length = sizeof(int);
-#ifndef SO_DOMAIN
-#define SO_DOMAIN 39
-#endif
-	if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &length) <0)
+	if(family == AF_INET6)
 	{
-		cs_log("getsockopt err - set_socket_priority()");
-	}
-	else
-	{
-		if (family == AF_INET6)
+		if(setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, (void *)&tos, sizeof(tos)) < 0)
 		{
-			if (setsockopt(fd, IPPROTO_IPV6, IPV6_TCLASS, (void *)&tos, sizeof(tos)) < 0)
-			{
-				cs_log("Setting IPV6_TCLASS failed, errno=%d, %s", errno, strerror(errno));
-			}
-			else
-			{
-				ret = ret ^ 0x02;
-			}
+			cs_log("Setting IPV6_TCLASS failed, errno=%d, %s", errno, strerror(errno));
+		}
+		else
+		{
+			ret |= 0x02;
+		}
+	}
+#endif
+
+#ifdef IP_TOS
+	if(family == AF_INET || family == AF_UNSPEC)
+	{
+		if(setsockopt(fd, IPPROTO_IP, IP_TOS, (void *)&tos, sizeof(tos)) < 0)
+		{
+			cs_log("Setting IP_TOS failed, errno=%d, %s", errno, strerror(errno));
+		}
+		else
+		{
+			ret |= 0x01;
+		}
+	}
+#ifdef IPV6SUPPORT
+	else if(family == AF_INET6)
+	{
+		// On Linux dual-stack sockets (IPV6_V6ONLY=0), IP_TOS applies to IPv4-mapped traffic;
+		// on BSD/macOS/Windows, IP_TOS on AF_INET6 is unsupported and returns an error.
+		int v6only = 1;
+#ifdef IPV6_V6ONLY
+		socklen_t v6only_len = sizeof(v6only);
+		if(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &v6only_len) != 0)
+			{ v6only = 1; }
+#endif
+		if(!v6only && setsockopt(fd, IPPROTO_IP, IP_TOS, (void *)&tos, sizeof(tos)) == 0)
+		{
+			ret |= 0x01;
 		}
 	}
 #endif
 #endif
 
 #ifdef SO_PRIORITY
-	if (setsockopt(fd, SOL_SOCKET, SO_PRIORITY, (void *)&cos, sizeof(cos)) < 0)
+	if(setsockopt(fd, SOL_SOCKET, SO_PRIORITY, (void *)&cos, sizeof(cos)) < 0)
 	{
-		cs_log("Setting SO_PRIORITY failed, errno=%d, %s", errno, strerror(errno));
+		cs_log("Setting SO_PRIORITY=%d failed, errno=%d, %s", cos, errno, strerror(errno));
 	}
 	else
 	{
-		ret = ret ^ 0x04;
+		ret |= 0x04;
 	}
 #endif
 
@@ -700,12 +656,13 @@ int32_t accept_connection(struct s_module *module, int8_t module_idx, int8_t por
 		if((n = recvfrom(port->fd, buf + 3, 1024 - 3, 0, (struct sockaddr *)&cad, (socklen_t *)&scad)) > 0)
 		{
 			uint16_t rl;
-			cl = find_client_by_ip(SIN_GET_ADDR(cad), ntohs(SIN_GET_PORT(cad)));
+			IN_ADDR_T ip = cs_sockaddr_ip(&cad);
+			cl = find_client_by_ip(ip, ntohs(SIN_GET_PORT(cad)));
 			rl = n;
 			buf[0] = 'U';
 			memcpy(buf + 1, &rl, 2);
 
-			if(cs_check_violation(SIN_GET_ADDR(cad), port->s_port))
+			if(cs_check_violation(ip, port->s_port))
 			{
 				NULLFREE(buf);
 				return 0;
@@ -713,12 +670,12 @@ int32_t accept_connection(struct s_module *module, int8_t module_idx, int8_t por
 
 			cs_log_dbg(D_TRACE, "got %d bytes on port %d from ip %s:%d client %s",
 							n, port->s_port,
-							cs_inet_ntoa(SIN_GET_ADDR(cad)), SIN_GET_PORT(cad),
+							cs_inet_ntoa(ip), SIN_GET_PORT(cad),
 							username(cl));
 
 			if(!cl)
 			{
-				cl = create_client(SIN_GET_ADDR(cad));
+				cl = create_client(ip);
 				if(!cl) { return 0; }
 
 				cl->module_idx = module_idx;
@@ -742,14 +699,15 @@ int32_t accept_connection(struct s_module *module, int8_t module_idx, int8_t por
 		int32_t pfd3;
 		if((pfd3 = accept(port->fd, (struct sockaddr *)&cad, (socklen_t *)&scad)) > 0)
 		{
+			IN_ADDR_T ip = cs_sockaddr_ip(&cad);
 
-			if(cs_check_violation(SIN_GET_ADDR(cad), port->s_port))
+			if(cs_check_violation(ip, port->s_port))
 			{
 				close(pfd3);
 				return 0;
 			}
 
-			cl = create_client(SIN_GET_ADDR(cad));
+			cl = create_client(ip);
 			if(cl == NULL)
 			{
 				close(pfd3);
@@ -784,10 +742,139 @@ void set_so_reuseport(int fd) {
 #endif
 }
 
+/*
+ * Allow an IPv6 socket to handle IPv4-mapped addresses (IPV6_V6ONLY=0).
+ * Returns 0 on success (or when unused), -1 on error with errno set.
+ */
+int32_t set_socket_dualstack(int32_t fd)
+{
+#if defined(IPV6SUPPORT) && defined(IPV6_V6ONLY)
+	int32_t val = 0;
+	return setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&val, sizeof(val));
+#else
+	(void)fd;
+	return 0;
+#endif
+}
+
+/* Extract the IP address from a socket address, mapping IPv4 to v4-mapped IPv6 when IPV6SUPPORT is enabled. */
+IN_ADDR_T cs_sockaddr_ip(const struct SOCKADDR *sa)
+{
+#ifdef IPV6SUPPORT
+	if(((const struct sockaddr *)sa)->sa_family == AF_INET)
+	{
+		IN_ADDR_T ip;
+		cs_in6addr_ipv4map(&ip, ((const struct sockaddr_in *)sa)->sin_addr.s_addr);
+		return ip;
+	}
+	return ((const struct sockaddr_in6 *)sa)->sin6_addr;
+#else
+	return sa->sin_addr.s_addr;
+#endif
+}
+
+#ifdef IPV6SUPPORT
+static pthread_once_t ipv6_avail_once = PTHREAD_ONCE_INIT;
+static bool ipv6_available = true;
+
+static void detect_ipv6_available(void)
+{
+	int32_t fd = socket(AF_INET6, SOCK_DGRAM, 0);
+	if(fd >= 0)
+		{ close(fd); }
+	ipv6_available = (fd >= 0 || (errno != EAFNOSUPPORT && errno != EPROTONOSUPPORT));
+}
+
+bool cs_ipv6_available(void)
+{
+	pthread_once(&ipv6_avail_once, detect_ipv6_available);
+	return ipv6_available;
+}
+#endif
+
+/* Create a dual-stack IPv6 socket when IPv6 is available, or an IPv4 socket otherwise. */
+int32_t cs_socket(int32_t type, int32_t proto)
+{
+#ifdef IPV6SUPPORT
+	if(cs_ipv6_available())
+	{
+		int32_t fd = socket(AF_INET6, type, proto);
+		if(fd >= 0)
+			{ set_socket_dualstack(fd); }
+		return fd;
+	}
+#endif
+	return socket(AF_INET, type, proto);
+}
+
+/*
+ * Fill sa for a socket created by cs_socket() and return its length,
+ * or 0 (with errno=EAFNOSUPPORT) if ip is a native IPv6 address without kernel IPv6.
+ */
+socklen_t cs_sockaddr(struct SOCKADDR *sa, const IN_ADDR_T *ip, uint16_t port)
+{
+	memset(sa, 0, sizeof(struct SOCKADDR));
+#ifdef IPV6SUPPORT
+	if(cs_ipv6_available())
+	{
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)sa;
+		sin6->sin6_family = AF_INET6;
+		sin6->sin6_port = htons(port);
+		sin6->sin6_addr = *ip;
+		return sizeof(struct sockaddr_in6);
+	}
+
+	struct sockaddr_in *sin = (struct sockaddr_in *)sa;
+	sin->sin_family = AF_INET;
+	sin->sin_port = htons(port);
+	if(IN6_IS_ADDR_V4MAPPED(ip) || IN6_IS_ADDR_V4COMPAT(ip))
+	{
+		memcpy(&sin->sin_addr.s_addr, ip->s6_addr + 12, 4);
+		return sizeof(struct sockaddr_in);
+	}
+	if(IN6_IS_ADDR_UNSPECIFIED(ip))
+		{ return sizeof(struct sockaddr_in); }
+
+	errno = EAFNOSUPPORT;
+	return 0;
+#else
+	sa->sin_family = AF_INET;
+	sa->sin_port = htons(port);
+	sa->sin_addr.s_addr = *ip;
+	return sizeof(struct sockaddr_in);
+#endif
+}
+
+int32_t bind_with_wait(int32_t fd, const struct sockaddr *addr, socklen_t addrlen, const char *desc)
+{
+	int32_t remaining = (cfg.bindwait > 0) ? cfg.bindwait : 0;
+	while(!exit_oscam)
+	{
+		if(bind(fd, addr, addrlen) == 0)
+			{ return 0; }
+
+		int bind_errno = errno;
+		if(bind_errno == EACCES || bind_errno == EINVAL || bind_errno == EAFNOSUPPORT || remaining <= 0)
+		{
+			cs_log("%s: Bind request failed (errno=%d: %s), giving up", desc, bind_errno, strerror(bind_errno));
+			errno = bind_errno;
+			return -1;
+		}
+		cs_log("%s: Bind request failed (%s), waiting another %d second%s",
+				desc, strerror(bind_errno), remaining, remaining == 1 ? "" : "s");
+		remaining--;
+		int32_t ms;
+		for(ms = 0; ms < 1000 && !exit_oscam; ms += 100)
+			{ cs_sleepms(100); }
+	}
+	errno = EINTR;
+	return -1;
+}
+
 int32_t start_listener(struct s_module *module, struct s_port *port)
 {
-	int32_t ov = 1, timeout, is_udp, i;
-	char ptxt[2][45];
+	int32_t ov = 1, is_udp, i;
+	char ptxt[2][64];
 	struct SOCKADDR sad; // structure to hold server's address
 	socklen_t sad_len;
 
@@ -822,7 +909,6 @@ int32_t start_listener(struct s_module *module, struct s_port *port)
 	}
 #endif
 
-	timeout = cfg.bindwait;
 	port->fd = 0;
 
 	if(port->s_port > 0) // test for illegal value
@@ -854,21 +940,10 @@ int32_t start_listener(struct s_module *module, struct s_port *port)
 		return 0;
 #endif
 	}
-#ifdef IPV6SUPPORT
-	// azbox toolchain do not have this define
-#ifndef IPV6_V6ONLY
-#define IPV6_V6ONLY 26
-#endif
-	else
+	else if(set_socket_dualstack(port->fd) < 0)
 	{
-		// set the server socket option to listen on IPv4 and IPv6 simultaneously
-		int val = 0;
-		if(setsockopt(port->fd, IPPROTO_IPV6, IPV6_V6ONLY, (void *)&val, sizeof(val)) < 0)
-		{
-			cs_log("%s: setsockopt(IPV6_V6ONLY) failed (errno=%d: %s)", module->desc, errno, strerror(errno));
-		}
+		cs_log("%s: setsockopt(IPV6_V6ONLY) failed (errno=%d: %s)", module->desc, errno, strerror(errno));
 	}
-#endif
 
 	ov = 1;
 	if(setsockopt(port->fd, SOL_SOCKET, SO_REUSEADDR, (void *)&ov, sizeof(ov)) < 0)
@@ -882,8 +957,16 @@ int32_t start_listener(struct s_module *module, struct s_port *port)
 	set_so_reuseport(port->fd);
 
 	int prio_ret = set_socket_priority(port->fd, cfg.netprio);
-	if (prio_ret > -1) {
-		snprintf(ptxt[1], sizeof(ptxt[1]), ", prio=%d [%s%s%s ]", cfg.netprio, prio_ret&0x04 ? " SO_PRIORITY" : "", prio_ret&0x01 ? " IP_TOS" : "", prio_ret&0x02 ? " IPV6_TCLASS" : "");
+	if(prio_ret > 0)
+	{
+		snprintf(ptxt[1], sizeof(ptxt[1]), ", prio=%u [%s%s%s ]", cfg.netprio,
+				(prio_ret & 0x04) ? " SO_PRIORITY" : "",
+				(prio_ret & 0x01) ? " IP_TOS" : "",
+				(prio_ret & 0x02) ? " IPV6_TCLASS" : "");
+	}
+	else if(prio_ret == 0)
+	{
+		snprintf(ptxt[1], sizeof(ptxt[1]), ", prio=%u [ failed ]", cfg.netprio);
 	}
 
 	if(!is_udp)
@@ -892,28 +975,11 @@ int32_t start_listener(struct s_module *module, struct s_port *port)
 		setsockopt(port->fd, SOL_SOCKET, SO_KEEPALIVE, (void *)&keep_alive, sizeof(keep_alive));
 	}
 
-	while(timeout-- && !exit_oscam)
+	if(bind_with_wait(port->fd, (struct sockaddr *)&sad, sad_len, module->desc) < 0)
 	{
-		if(bind(port->fd, (struct sockaddr *)&sad, sad_len) < 0)
-		{
-			if(timeout)
-			{
-				cs_log("%s: Bind request failed (%s), waiting another %d seconds",
-						module->desc, strerror(errno), timeout);
-				cs_sleepms(1000);
-			}
-			else
-			{
-				cs_log("%s: Bind request failed (%s), giving up", module->desc, strerror(errno));
-				close(port->fd);
-				port->fd = 0;
-				return 0;
-			}
-		}
-		else
-		{
-			timeout = 0;
-		}
+		close(port->fd);
+		port->fd = 0;
+		return 0;
 	}
 
 	if(!is_udp)

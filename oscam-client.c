@@ -887,6 +887,16 @@ void free_client(struct s_client *cl)
 	if(cl->pfd)
 	{
 		close(cl->pfd);
+		cl->pfd = 0;
+	}
+
+	if(rdr)
+	{
+		uint64_t restart_id = reader_cleanup_get_id(rdr);
+		if(reader_cleanup_done(rdr, cl) && restart_id)
+		{
+			restart_cardreader_by_id(restart_id);
+		}
 	}
 
 	// Clean all remaining structures

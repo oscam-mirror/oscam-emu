@@ -49,7 +49,7 @@ body {
 /* pre_shutdown.html */
 h4 {
 	font-size:18px;
-	line-height:9px;
+	line-height:1.3;
 	margin:20px 0;
 	color:#F00
 }
@@ -98,7 +98,7 @@ a:hover {
 a.debugl:link, a.sizeml:link {
 	margin:0 1px
 }
-a.debugl:hover, a.debugs:hover, a.sizeml:hover, a.sizems:hover {
+a.debugl:hover, a.debugs:hover, a.debugls:hover, a.sizeml:hover, a.sizemls:hover {
 	background-color:#A00;
 	color:#FFF
 }
@@ -125,7 +125,8 @@ a.tooltip1 span {
 a.tooltip1 {
 	color:#F00
 }
-a:hover span {
+a.tooltip:hover span,
+a.tooltip1:hover span {
 	display:block;
 	position:absolute;
 	top:1em;
@@ -1160,7 +1161,7 @@ only screen and (min-device-width : 320px) and (max-device-width : 568px) and (o
 #wikiPopup {
 	display:none;
 	position:absolute;
-	z-index:10;
+	z-index:200;
 	width:400px;
 	background-color:#FFF;
 	border:2px solid #AAA;
