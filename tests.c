@@ -30,6 +30,8 @@
 #include "oscam-cache.h"
 #include "oscam-chk.h"
 #include "oscam-config.h"
+#include "oscam-emm.h"
+#include "oscam-emm-cache.h"
 #include "oscam-lock.h"
 #include "oscam-reader.h"
 #include "oscam-string.h"
@@ -3355,6 +3357,141 @@ static int run_cardreader_card_done_tests(void)
 #endif
 
 /* ========================================================================= */
+/*  EMM cache dispatch                                                       */
+/* ========================================================================= */
+
+static int32_t test_iso_get_emm_type(EMM_PACKET *ep, struct s_reader *UNUSED(rdr))
+{
+	ep->type = GLOBAL;
+	return 1;
+}
+
+static int run_emm_cache_dispatch_tests(void)
+{
+	int failures = 0;
+	struct s_cardsystem cs;
+	struct s_auth acc;
+	struct s_client cl, r1_cl, r2_cl, dummy_first_client;
+	struct s_client *saved_first_client = first_client;
+	struct s_reader r1, r2;
+	EMM_PACKET ep;
+	uint8_t md5tmp[MD5_DIGEST_LENGTH];
+	char tmpdir[] = "/tmp/oscam-emm-cache-XXXXXX";
+	char *saved_emmlogdir = cfg.emmlogdir;
+	char p1[256] = "", p2[256] = "", line[512] = "";
+	FILE *f;
+
+	memset(&cs, 0, sizeof(cs));
+	memset(&acc, 0, sizeof(acc));
+	memset(&cl, 0, sizeof(cl));
+	memset(&r1_cl, 0, sizeof(r1_cl));
+	memset(&r2_cl, 0, sizeof(r2_cl));
+	memset(&dummy_first_client, 0, sizeof(dummy_first_client));
+	memset(&r1, 0, sizeof(r1));
+	memset(&r2, 0, sizeof(r2));
+	memset(&ep, 0, sizeof(ep));
+	r1_cl.kill = 1;
+	r2_cl.kill = 1;
+
+	if(!mkdtemp(tmpdir))
+	{
+		test_failf("cross-reader cache test: mkdtemp failed");
+		return 1;
+	}
+	cfg.emmlogdir = tmpdir;
+	first_client = &dummy_first_client;
+	snprintf(p1, sizeof(p1), "%s/cache-r1_global_emm.log", tmpdir);
+	snprintf(p2, sizeof(p2), "%s/cache-r2_global_emm.log", tmpdir);
+
+	cs.desc = "test-cache";
+	cs.get_emm_type = test_iso_get_emm_type;
+
+	snprintf(acc.usr, sizeof(acc.usr), "test-usr");
+	cl.account = &acc;
+	cl.grp = 1;
+	cl.aureader_list = ll_create("test_cache_au");
+	if(!cl.aureader_list)
+	{
+		test_failf("cross-reader cache test: failed to allocate aureader_list");
+		failures++;
+	}
+	else
+	{
+		snprintf(r1.label, sizeof(r1.label), "cache-r1");
+		r1.client = &r1_cl;
+		r1.enable = 1;
+		r1.grp = 1;
+		r1.caid = 0x1805;
+		r1.card_status = CARD_INSERTED;
+		r1.csystem = &cs;
+		r1.csystem_active = true;
+		r1.cachemm = 1;
+		r1.rewritemm = 1;
+		r1.saveemm = EMM_GLOBAL;
+
+		snprintf(r2.label, sizeof(r2.label), "cache-r2");
+		r2.client = &r2_cl;
+		r2.enable = 1;
+		r2.grp = 1;
+		r2.caid = 0x1805;
+		r2.card_status = CARD_INSERTED;
+		r2.csystem = &cs;
+		r2.csystem_active = true;
+		r2.cachemm = 1;
+		r2.rewritemm = 1;
+		r2.saveemm = EMM_GLOBAL;
+
+		ep.caid[0] = 0x18;
+		ep.caid[1] = 0x05;
+		ep.emmlen = 30;
+		ep.emm[0] = 0x82;
+		ep.emm[1] = 0x70;
+		ep.emm[2] = 27;
+		ep.emm[10] = 0x44;
+		ep.skip_filter_check = 1;
+
+		/* Seed cache hit on r1 only */
+		MD5(ep.emm, SCT_LEN(ep.emm), md5tmp);
+		struct s_emmstat *st1 = get_emm_stat(&r1, md5tmp, GLOBAL);
+		if(st1) { st1->count = 1; }
+
+		ll_append(cl.aureader_list, &r1);
+		ll_append(cl.aureader_list, &r2);
+
+		do_emm(&cl, &ep);
+
+		f = fopen(p1, "r");
+		if(!f || !fgets(line, sizeof(line), f) || !strstr(line, "emmcache"))
+		{
+			test_failf("cross-reader cache test: expected r1 cache hit log");
+			failures++;
+		}
+		if(f) { fclose(f); }
+
+		line[0] = '\0';
+		f = fopen(p2, "r");
+		if(!f || !fgets(line, sizeof(line), f) || !strstr(line, "written"))
+		{
+			test_failf("cross-reader cache test: r1 cache hit suppressed delivery to r2");
+			failures++;
+		}
+		if(f) { fclose(f); }
+
+		ll_destroy(&cl.aureader_list);
+		ll_destroy_data(&r1.emmstat);
+		ll_destroy_data(&r2.emmstat);
+	}
+
+	unlink(p1);
+	unlink(p2);
+	rmdir(tmpdir);
+	cfg.emmlogdir = saved_emmlogdir;
+	first_client = saved_first_client;
+
+	return failures;
+}
+
+/* ========================================================================= */
 /*  Entry point                                                              */
 /* ========================================================================= */
 
@@ -3378,6 +3515,7 @@ int run_all_tests(void)
 #ifdef WITH_CARDREADER
 	failures += run_suite("reader: card_done lifecycle",   run_cardreader_card_done_tests);
 #endif
+	failures += run_suite("emm: cross-reader cache dispatch", run_emm_cache_dispatch_tests);
 
 	failures += run_suite("crypto: MD5 & MD5-crypt",       run_md5_tests);
 #ifdef TEST_HAS_SHA1
