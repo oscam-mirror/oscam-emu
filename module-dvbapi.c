@@ -4584,6 +4584,24 @@ int32_t dvbapi_parse_capmt(const uint8_t *buffer, uint32_t length, int32_t connf
 					continue;
 				}
 			}
+			else if(config_enabled(WITH_COOLAPI) || config_enabled(WITH_COOLAPI2))
+			{
+				// A recording or stream of the program started or stopped: start over with the new demuxes.
+				if(demux[i].demux_index != parameters.demux_index || demux[i].ca_mask != parameters.ca_mask)
+				{
+					if(demux[i].socket_fd == connfd)
+					{
+						demux[i].stop_descrambling = true;
+					}
+
+					// UPDATE is refused for an unknown program.
+					if(ca_pmt_list_management == CA_PMT_LIST_UPDATE)
+					{
+						ca_pmt_list_management = CA_PMT_LIST_ADD;
+					}
+					continue;
+				}
+			}
 
 			// A program update is normally signaled by either a list management:
 			// 1. UPDATE for an existing program
