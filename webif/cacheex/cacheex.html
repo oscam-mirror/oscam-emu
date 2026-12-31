@@ -15,7 +15,7 @@
 ##TPLMENU##
 	<DIV ID="subnav">
 		<UL ID="nav">
-			<LI CLASS="configmenu"><A HREF="cacheex.html?action=resetallcacheexstats">Reset CacheEX-Stats</A></LI>
+			<LI CLASS="configmenu"><A HREF="cacheex.html?action=resetallcacheexstats" onclick="return confirm('Reset CacheEX-Stats ?')">Reset CacheEX-Stats</A></LI>
 ##TPLPOLLINGSET##
 		</UL>
 	</DIV>
@@ -32,7 +32,7 @@
 				<TH>Direction</TH>
 				<TH data-sort="string-ins" class="sortable">Type</TH>
 				<TH data-sort="string-ins" class="sortable">Name</TH>
-				<TH data-sort="string-ins" class="sortable">IP</TH>
+				<TH data-sort="ip" class="sortable">IP</TH>
 				<TH data-sort="string-ins" class="sortable">NODE</TH>
 				<TH data-sort="string-ins" class="sortable">Cache EX Mode</TH>
 				<TH data-sort="int" class="sortable">Push</TH>
