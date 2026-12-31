@@ -435,111 +435,176 @@ void chk_cltab(char *classasc, CLASSTAB *clstab)
 	NULLFREE(oldclstab.bclass);
 }
 
+static int32_t parse_port_num(const char *s, bool allow_des_key)
+{
+	if(!s) { return 0; }
+	while(*s == ' ' || *s == '\t') { s++; }
+	if(*s < '0' || *s > '9') { return 0; }
+	errno = 0;
+	char *end = NULL;
+	long val = strtol(s, &end, 10);
+	if(errno != 0 || end == s || val <= 0 || val > 65535)
+		{ return 0; }
+	while(*end == ' ' || *end == '\t') { end++; }
+	if(*end == '\0' || (allow_des_key && *end == '{'))
+		{ return (int32_t)val; }
+	return 0;
+}
+
 void chk_port_tab(char *portasc, PTAB *ptab)
 {
-	int32_t i, j, nfilts, ifilt, iport;
+	int32_t cur_port = -1, cur_filt = -1, ntokens = 0;
+	bool saw_at = false;
 	PTAB *newptab;
-	char *ptr1, *ptr2, *ptr3, *saveptr1 = NULL;
-	char *ptr[CS_MAXPORTS] = {0};
-	int32_t port[CS_MAXPORTS] = {0};
-	if(!cs_malloc(&newptab, sizeof(PTAB)))
+	char *ptr1, *ptr2, *ptr3, *saveptr1 = NULL, *first_tok = NULL;
+	if(!portasc || !ptab || !cs_malloc(&newptab, sizeof(PTAB)))
 		{ return; }
 
-	for(nfilts = i = 0, ptr1 = strtok_r(portasc, ";", &saveptr1); (i < CS_MAXPORTS) && (ptr1); ptr1 = strtok_r(NULL, ";", &saveptr1), i++)
+	for(ptr1 = strtok_r(portasc, ";", &saveptr1); ptr1; ptr1 = strtok_r(NULL, ";", &saveptr1))
 	{
-		ptr[i] = ptr1;
-
-		if(!newptab->ports[i].ncd && !cs_malloc(&newptab->ports[i].ncd, sizeof(struct ncd_port)))
-			{ break; }
+		char *filter_str = NULL;
+		ntokens++;
+		if(ntokens == 1)
+			{ first_tok = ptr1; }
 
 		if((ptr2 = strchr(trim(ptr1), '@')))
 		{
+			saw_at = true;
 			*ptr2++ = '\0';
-			newptab->ports[i].s_port = atoi(ptr1);
+			int32_t sp = parse_port_num(ptr1, true);
+			if(sp <= 0 || newptab->nports >= CS_MAXPORTS)
+			{
+				cur_port = -1;
+				cur_filt = -1;
+				continue;
+			}
+
+			int32_t p = newptab->nports;
+			if(!cs_malloc(&newptab->ports[p].ncd, sizeof(struct ncd_port)))
+			{
+				cur_port = -1;
+				cur_filt = -1;
+				break;
+			}
+
+			newptab->ports[p].s_port = sp;
+			newptab->ports[p].ncd->ncd_key_is_set = false;
 
 			//checking for des key for port
-			newptab->ports[i].ncd->ncd_key_is_set = false;
 			if((ptr3 = strchr(trim(ptr1), '{')))
 			{
 				*ptr3++ = '\0';
-				if(key_atob_l(ptr3, newptab->ports[i].ncd->ncd_key, sizeof(newptab->ports[i].ncd->ncd_key) * 2))
-					{ fprintf(stderr, "newcamd: error in DES Key for port %s -> ignored\n", ptr1); }
+				size_t key_hex_len = sizeof(newptab->ports[p].ncd->ncd_key) * 2;
+				if(cs_strlen(ptr3) < key_hex_len ||
+					key_atob_l(ptr3, newptab->ports[p].ncd->ncd_key, (int32_t)key_hex_len))
+				{
+					memset(newptab->ports[p].ncd->ncd_key, 0, sizeof(newptab->ports[p].ncd->ncd_key));
+					fprintf(stderr, "newcamd: error in DES Key for port %s -> ignored\n", ptr1);
+				}
 				else
-					{ newptab->ports[i].ncd->ncd_key_is_set = true; }
+				{
+					newptab->ports[p].ncd->ncd_key_is_set = true;
+				}
 			}
 
-			ptr[i] = ptr2;
-			port[i] = newptab->ports[i].s_port;
 			newptab->nports++;
+			cur_port = p;
+			cur_filt = -1;
+			filter_str = ptr2;
 		}
-		nfilts++;
-	}
-
-	if(nfilts == 1 && cs_strlen(portasc) < 6 && newptab->ports[0].s_port == 0)
-	{
-		newptab->ports[0].s_port = atoi(portasc);
-		newptab->nports = 1;
-	}
-
-	iport = ifilt = 0;
-	for(i = 0; i < nfilts; i++)
-	{
-		if(port[i] != 0)
-			{ iport = i; }
-		for(j = 0, ptr3 = strtok_r(ptr[i], ",", &saveptr1); (j < CS_MAXPROV) && (ptr3); ptr3 = strtok_r(NULL, ",", &saveptr1), j++)
+		else if(cur_port >= 0)
 		{
-			if((ptr2 = strchr(trim(ptr3), ':')))
+			filter_str = ptr1;
+		}
+
+		if(cur_port >= 0 && filter_str)
+		{
+			NCD_FTAB *nftab = &newptab->ports[cur_port].ncd->ncd_ftab;
+			int32_t max_filts = (int32_t)(sizeof(nftab->filts) / sizeof(nftab->filts[0]));
+			char *saveptr2 = NULL;
+
+			for(ptr3 = strtok_r(filter_str, ",", &saveptr2); ptr3; ptr3 = strtok_r(NULL, ",", &saveptr2))
 			{
-				*ptr2++ = '\0';
-				ifilt = newptab->ports[iport].ncd->ncd_ftab.nfilts++;
-				j = 0;
-				newptab->ports[iport].ncd->ncd_ftab.filts[ifilt].caid = (uint16_t)a2i(ptr3, 4);
-				newptab->ports[iport].ncd->ncd_ftab.filts[ifilt].prids[j] = a2i(ptr2, 6);
+				if((ptr2 = strchr(trim(ptr3), ':')))
+				{
+					*ptr2++ = '\0';
+					if(nftab->nfilts >= max_filts)
+					{
+						cur_filt = -1;
+						continue;
+					}
+					cur_filt = nftab->nfilts++;
+					nftab->filts[cur_filt].caid = (uint16_t)a2i(ptr3, 2);
+					nftab->filts[cur_filt].nprids = 0;
+					nftab->filts[cur_filt].prids[nftab->filts[cur_filt].nprids++] = a2i(ptr2, 3);
+				}
+				else if(cur_filt >= 0 && cur_filt < max_filts && nftab->filts[cur_filt].nprids < CS_MAXPROV)
+				{
+					nftab->filts[cur_filt].prids[nftab->filts[cur_filt].nprids++] = a2i(ptr3, 3);
+				}
 			}
-			else
-			{
-				newptab->ports[iport].ncd->ncd_ftab.filts[ifilt].prids[j] = a2i(ptr3, 6);
-			}
-			newptab->ports[iport].ncd->ncd_ftab.filts[ifilt].nprids++;
 		}
 	}
+
+	if(newptab->nports == 0 && ntokens == 1 && !saw_at && first_tok)
+	{
+		char *trimmed = trim(first_tok);
+		int32_t sp = parse_port_num(trimmed, false);
+		if(cs_strlen(trimmed) < 6 && sp > 0 &&
+			cs_malloc(&newptab->ports[0].ncd, sizeof(struct ncd_port)))
+		{
+			newptab->ports[0].s_port = sp;
+			newptab->nports = 1;
+		}
+	}
+
 	memcpy(ptab, newptab, sizeof(PTAB));
 	NULLFREE(newptab);
 }
 
 void chk_port_camd35_tab(char *portasc, PTAB *ptab)
 {
-	int32_t i, j;
+	int32_t j;
 	PTAB *newptab;
 	char *ptr1, *ptr2, *ptr4, *provids, *saveptr1 = NULL, *saveptr2 = NULL;
-	if(!cs_malloc(&newptab, sizeof(PTAB)))
+	if(!portasc || !ptab || !cs_malloc(&newptab, sizeof(PTAB)))
 		{ return; }
 
-	for(i = 0, ptr1 = strtok_r(portasc, ";", &saveptr1); (i < CS_MAXPORTS) && (ptr1); ptr1 = strtok_r(NULL, ";", &saveptr1), i++)
+	for(ptr1 = strtok_r(portasc, ";", &saveptr1); (newptab->nports < CS_MAXPORTS) && (ptr1); ptr1 = strtok_r(NULL, ";", &saveptr1))
 	{
-		if(!newptab->ports[newptab->nports].ncd && !cs_malloc(&newptab->ports[i].ncd, sizeof(struct ncd_port)))
-			{ break; }
-		newptab->ports[newptab->nports].s_port = atoi(ptr1);
+		int32_t p = newptab->nports;
 		if((ptr2 = strchr(trim(ptr1), '@')))
 		{
 			*ptr2++ = '\0'; // clean up @ symbol
-			newptab->ports[newptab->nports].s_port = atoi(ptr1);
+			int32_t sp = parse_port_num(ptr1, false);
+			if(sp <= 0)
+				{ continue; }
+			if(!cs_malloc(&newptab->ports[p].ncd, sizeof(struct ncd_port)))
+				{ break; }
+			newptab->ports[p].s_port = sp;
 			if((provids = strchr(trim(ptr2), ':')))
+			{
+				*provids++ = '\0'; // clean up : symbol
+				saveptr2 = NULL;
+				for(j = 0, ptr4 = strtok_r(provids, ",", &saveptr2); (j < CS_MAXPROV) && (ptr4); ptr4 = strtok_r(NULL, ",", &saveptr2), j++)
 				{
-					*provids++ = '\0'; // clean up : symbol
-					for(j = 0, ptr4 = strtok_r(provids, ",", &saveptr2); (i < CS_MAXPORTS) && (ptr4); ptr4 = strtok_r(NULL, ",", &saveptr2), j++)
-					{
-						newptab->ports[newptab->nports].ncd->ncd_ftab.filts[0].prids[j] = a2i(ptr4, 6);
-					}
-					newptab->ports[newptab->nports].ncd->ncd_ftab.filts[0].nprids=j;
+					newptab->ports[p].ncd->ncd_ftab.filts[0].prids[j] = a2i(ptr4, 3);
 				}
-			newptab->ports[newptab->nports].ncd->ncd_ftab.filts[0].caid = (uint16_t)a2i(ptr2, sizeof(ptr2));
+				newptab->ports[p].ncd->ncd_ftab.filts[0].nprids = (uint8_t)j;
+			}
+			newptab->ports[p].ncd->ncd_ftab.filts[0].caid = (uint16_t)a2i(ptr2, 2);
 			newptab->nports++;
 		}
 		else
 		{
-			newptab->ports[newptab->nports].s_port = atoi(ptr1);
-			if (newptab->ports[newptab->nports].s_port) { newptab->nports++; };
+			int32_t sp = parse_port_num(ptr1, false);
+			if(sp > 0)
+			{
+				if(!cs_malloc(&newptab->ports[p].ncd, sizeof(struct ncd_port)))
+					{ break; }
+				newptab->ports[p].s_port = sp;
+				newptab->nports++;
+			}
 		}
 	}
 	memcpy(ptab, newptab, sizeof(PTAB));

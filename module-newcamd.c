@@ -1504,12 +1504,18 @@ static void newcamd_process_emm(uint8_t *buf, int32_t len)
 		return;
 	}
 
-	caid = cfg.ncd_ptab.ports[cl->port_idx].ncd->ncd_ftab.filts[0].caid;
+	int32_t pi = cl->port_idx;
+	if(pi < 0 || pi >= cfg.ncd_ptab.nports || pi >= CS_MAXPORTS || !cfg.ncd_ptab.ports[pi].ncd)
+	{
+		return;
+	}
+
+	caid = cfg.ncd_ptab.ports[pi].ncd->ncd_ftab.filts[0].caid;
 
 	epg.caid[0] = (uint8_t)(caid >> 8);
 	epg.caid[1] = (uint8_t)(caid);
 
-	provid = cfg.ncd_ptab.ports[cl->port_idx].ncd->ncd_ftab.filts[0].prids[0];
+	provid = cfg.ncd_ptab.ports[pi].ncd->ncd_ftab.filts[0].prids[0];
 
 	epg.provid[0] = (uint8_t)(provid >> 24);
 	epg.provid[1] = (uint8_t)(provid >> 16);
