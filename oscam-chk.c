@@ -375,6 +375,7 @@ int32_t chk_sfilter(ECM_REQUEST *er, PTAB *ptab)
 
 	if(!ptab) { return (1); }
 	struct s_client *cur_cl = cur_client();
+	if(!cur_cl) { return (1); }
 
 	caid = er->caid;
 	prid = er->prid;
@@ -383,16 +384,18 @@ int32_t chk_sfilter(ECM_REQUEST *er, PTAB *ptab)
 	if(cfg.ncd_mgclient)
 		{ return 1; }
 
-	if(ptab->nports && ptab->ports[pi].ncd && ptab->ports[pi].ncd->ncd_ftab.nfilts)
+	if(pi >= 0 && pi < ptab->nports && pi < CS_MAXPORTS && ptab->ports[pi].ncd && ptab->ports[pi].ncd->ncd_ftab.nfilts > 0)
 	{
-		for(rc = j = 0; (!rc) && (j < ptab->ports[pi].ncd->ncd_ftab.nfilts); j++)
+		NCD_FTAB *nftab = &ptab->ports[pi].ncd->ncd_ftab;
+		int32_t max_filts = (int32_t)(sizeof(nftab->filts) / sizeof(nftab->filts[0]));
+		for(rc = j = 0; (!rc) && (j < nftab->nfilts) && (j < max_filts); j++)
 		{
-			scaid = ptab->ports[pi].ncd->ncd_ftab.filts[j].caid;
+			scaid = nftab->filts[j].caid;
 			if(caid == 0 || (caid != 0 && caid == scaid))
 			{
-				for(i = 0; (!rc) && i < ptab->ports[pi].ncd->ncd_ftab.filts[j].nprids; i++)
+				for(i = 0; (!rc) && i < nftab->filts[j].nprids && i < CS_MAXPROV; i++)
 				{
-					sprid = ptab->ports[pi].ncd->ncd_ftab.filts[j].prids[i];
+					sprid = nftab->filts[j].prids[i];
 					cs_log_dbg(D_CLIENT, "trying server filter %04X@%06X", scaid, sprid);
 					if(prid == sprid)
 					{
