@@ -30,6 +30,7 @@
 #include "oscam-cache.h"
 #include "oscam-chk.h"
 #include "oscam-config.h"
+#include "oscam-ecm.h"
 #include "oscam-emm.h"
 #include "oscam-emm-cache.h"
 #include "oscam-lock.h"
@@ -3491,6 +3492,318 @@ static int run_emm_cache_dispatch_tests(void)
 	return failures;
 }
 
+#ifdef MODULE_NEWCAMD
+static uint32_t run_newcamd_get_cw_case(struct s_client *cl, uint16_t caid, uint32_t init_prid)
+{
+	ECM_REQUEST *er = NULL;
+	if(!cs_malloc(&er, sizeof(ECM_REQUEST)))
+		{ return 0xFFFFFFFFU; }
+
+	er->caid = caid;
+	er->prid = init_prid;
+	er->srvid = 0x1234;
+	er->ecmlen = 4;
+	er->ecm[0] = 0x00; /* non-0x80/0x81 so get_cw() exits via send_dcw()+free_ecm() after filters */
+	er->ecm[1] = 0x00;
+	er->ecm[2] = 0x01;
+	er->ecm[3] = 0x00;
+
+	cl->last_provid = 0xFFFFFFFFU;
+	get_cw(cl, er);
+	return cl->last_provid;
+}
+
+static int run_newcamd_default_provid_tests(void)
+{
+	int failures = 0;
+	PTAB saved_ptab = cfg.ncd_ptab;
+	int8_t saved_mgclient = cfg.ncd_mgclient;
+	struct s_client *saved_first_client = first_client;
+	struct s_client dummy_first_client;
+	struct s_client cl;
+	struct s_auth acc;
+	struct s_module *mod0;
+	struct s_module saved_mod0;
+	bool has_key = false;
+
+	memset(&dummy_first_client, 0, sizeof(dummy_first_client));
+	memset(&cl, 0, sizeof(cl));
+	memset(&acc, 0, sizeof(acc));
+	memset(&cfg.ncd_ptab, 0, sizeof(cfg.ncd_ptab));
+
+	first_client = &dummy_first_client;
+	snprintf(acc.usr, sizeof(acc.usr), "ncd-test-usr");
+	cl.account = &acc;
+	cl.grp = 1;
+	cl.ncd_server = 1;
+	cl.module_idx = 0;
+	cl.port_idx = 0;
+	mod0 = get_module(&cl);
+	saved_mod0 = *mod0;
+	memset(mod0, 0, sizeof(*mod0));
+
+	if(pthread_key_create(&getclient, NULL) != 0)
+	{
+		test_failf("newcamd default provid: pthread_key_create(getclient) failed");
+		failures++;
+		goto cleanup;
+	}
+	has_key = true;
+	if(pthread_setspecific(getclient, &cl) != 0)
+	{
+		test_failf("newcamd default provid: pthread_setspecific(getclient) failed");
+		failures++;
+		goto cleanup;
+	}
+
+	/* 1. Single-filter port: match stamps default provid, non-zero prid preserved, cross-CAID stays 0 */
+	{
+		char portbuf[] = "10000@0100:000068,00006A";
+		chk_port_tab(portbuf, &cfg.ncd_ptab);
+		mod0->ptab = cfg.ncd_ptab;
+		cfg.ncd_mgclient = 1;
+
+		uint32_t got = run_newcamd_get_cw_case(&cl, 0x0100, 0);
+		if(got != 0x000068)
+		{
+			test_failf("single-filter matching CAID: got prid=%06X want 000068", got);
+			failures++;
+		}
+
+		got = run_newcamd_get_cw_case(&cl, 0x0100, 0x00006A);
+		if(got != 0x00006A)
+		{
+			test_failf("single-filter explicit prid: got prid=%06X want 00006A", got);
+			failures++;
+		}
+
+		got = run_newcamd_get_cw_case(&cl, 0x098D, 0);
+		if(got != 0)
+		{
+			test_failf("single-filter cross-CAID (mgclient=1): got prid=%06X want 000000", got);
+			failures++;
+		}
+
+		clear_ptab(&cfg.ncd_ptab);
+		memset(&mod0->ptab, 0, sizeof(mod0->ptab));
+	}
+
+	/* 2. Multi-filter port: scans all filters for matching CAID and passes chk_sfilter */
+	{
+		char portbuf[] = "10000@0100:000068;0500:032830";
+		chk_port_tab(portbuf, &cfg.ncd_ptab);
+		mod0->ptab = cfg.ncd_ptab;
+		cfg.ncd_mgclient = 0;
+
+		uint32_t got = run_newcamd_get_cw_case(&cl, 0x0100, 0);
+		if(got != 0x000068)
+		{
+			test_failf("multi-filter 1st CAID: got prid=%06X want 000068", got);
+			failures++;
+		}
+
+		got = run_newcamd_get_cw_case(&cl, 0x0500, 0);
+		if(got != 0x032830)
+		{
+			test_failf("multi-filter 2nd CAID: got prid=%06X want 032830", got);
+			failures++;
+		}
+
+		ECM_REQUEST er_chk;
+		memset(&er_chk, 0, sizeof(er_chk));
+		er_chk.caid = 0x0500;
+		er_chk.prid = got;
+		if(!chk_sfilter(&er_chk, &cfg.ncd_ptab))
+		{
+			test_failf("multi-filter 2nd CAID: chk_sfilter rejected stamped prid=%06X", got);
+			failures++;
+		}
+
+		got = run_newcamd_get_cw_case(&cl, 0x098D, 0);
+		if(got != 0)
+		{
+			test_failf("multi-filter unlisted CAID: got prid=%06X want 000000", got);
+			failures++;
+		}
+
+		memset(&er_chk, 0, sizeof(er_chk));
+		er_chk.caid = 0x098D;
+		er_chk.prid = got;
+		if(chk_sfilter(&er_chk, &cfg.ncd_ptab))
+		{
+			test_failf("multi-filter unlisted CAID: chk_sfilter unexpectedly allowed 098D@000000");
+			failures++;
+		}
+
+		clear_ptab(&cfg.ncd_ptab);
+		memset(&mod0->ptab, 0, sizeof(mod0->ptab));
+	}
+
+	/* 3. Wildcard CAID 0000, empty nfilts, and zero nprids never stamp a provider */
+	{
+		struct ncd_port np;
+		memset(&np, 0, sizeof(np));
+		cfg.ncd_ptab.nports = 1;
+		cfg.ncd_ptab.ports[0].s_port = 10000;
+		cfg.ncd_ptab.ports[0].ncd = &np;
+		mod0->ptab = cfg.ncd_ptab;
+		cfg.ncd_mgclient = 1;
+
+		/* Wildcard CAID 0x0000 with non-zero prids[0] */
+		np.ncd_ftab.nfilts = 1;
+		np.ncd_ftab.filts[0].caid = 0x0000;
+		np.ncd_ftab.filts[0].nprids = 1;
+		np.ncd_ftab.filts[0].prids[0] = 0x000068;
+		if(run_newcamd_get_cw_case(&cl, 0x098D, 0) != 0)
+		{
+			test_failf("wildcard CAID port unexpectedly stamped provider onto 098D");
+			failures++;
+		}
+
+		/* Empty nfilts == 0 with stale filts[0] data */
+		np.ncd_ftab.nfilts = 0;
+		np.ncd_ftab.filts[0].caid = 0x0100;
+		np.ncd_ftab.filts[0].nprids = 1;
+		np.ncd_ftab.filts[0].prids[0] = 0x000068;
+		if(run_newcamd_get_cw_case(&cl, 0x0100, 0) != 0)
+		{
+			test_failf("empty nfilts port unexpectedly stamped provider");
+			failures++;
+		}
+
+		/* Matching CAID with nprids == 0 and stale prids[0] data */
+		np.ncd_ftab.nfilts = 1;
+		np.ncd_ftab.filts[0].caid = 0x0100;
+		np.ncd_ftab.filts[0].nprids = 0;
+		np.ncd_ftab.filts[0].prids[0] = 0x000068;
+		if(run_newcamd_get_cw_case(&cl, 0x0100, 0) != 0)
+		{
+			test_failf("zero-nprids filter unexpectedly stamped provider");
+			failures++;
+		}
+
+		/* Oversized nfilts (> 16) is clamped cleanly without OOB read in get_cw() and chk_sfilter() */
+		np.ncd_ftab.nfilts = 100;
+		np.ncd_ftab.filts[0].caid = 0x0100;
+		np.ncd_ftab.filts[0].nprids = 1;
+		np.ncd_ftab.filts[0].prids[0] = 0x000068;
+		if(run_newcamd_get_cw_case(&cl, 0x098D, 0) != 0)
+		{
+			test_failf("oversized nfilts unexpectedly stamped provider onto 098D");
+			failures++;
+		}
+		cfg.ncd_mgclient = 0;
+		{
+			ECM_REQUEST er_nf;
+			memset(&er_nf, 0, sizeof(er_nf));
+			er_nf.caid = 0x098D;
+			er_nf.prid = 0;
+			if(chk_sfilter(&er_nf, &cfg.ncd_ptab) != 0)
+			{
+				test_failf("chk_sfilter unexpectedly allowed 098D with oversized nfilts");
+				failures++;
+			}
+		}
+
+		/* Out-of-bounds port_idx values: -1, nports (off-by-one), CS_MAXPORTS */
+		cfg.ncd_mgclient = 0;
+		cfg.ncd_ptab.ports[1].ncd = &np; /* ensures off-by-one pi == nports would actually stamp if unguarded */
+		mod0->ptab = cfg.ncd_ptab;
+		int32_t bad_pis[3] = { -1, 1, CS_MAXPORTS };
+		for(int bi = 0; bi < 3; bi++)
+		{
+			cl.port_idx = bad_pis[bi];
+			if(run_newcamd_get_cw_case(&cl, 0x0100, 0) != 0)
+			{
+				test_failf("OOB port_idx=%d unexpectedly stamped provider", bad_pis[bi]);
+				failures++;
+			}
+			ECM_REQUEST er_oob;
+			memset(&er_oob, 0, sizeof(er_oob));
+			er_oob.caid = 0x0100;
+			er_oob.prid = 0;
+			if(chk_sfilter(&er_oob, &cfg.ncd_ptab) != 1)
+			{
+				test_failf("chk_sfilter failed on OOB port_idx=%d", bad_pis[bi]);
+				failures++;
+			}
+		}
+		cfg.ncd_ptab.ports[1].ncd = NULL;
+
+		/* Oversized nports (> CS_MAXPORTS) with port_idx == CS_MAXPORTS is clamped */
+		cfg.ncd_ptab.nports = CS_MAXPORTS + 5;
+		mod0->ptab = cfg.ncd_ptab;
+		cl.port_idx = CS_MAXPORTS;
+		if(run_newcamd_get_cw_case(&cl, 0x0100, 0) != 0)
+		{
+			test_failf("oversized nports with port_idx=CS_MAXPORTS unexpectedly stamped provider");
+			failures++;
+		}
+		{
+			ECM_REQUEST er_oob;
+			memset(&er_oob, 0, sizeof(er_oob));
+			er_oob.caid = 0x0100;
+			if(chk_sfilter(&er_oob, &cfg.ncd_ptab) != 1)
+			{
+				test_failf("chk_sfilter failed on oversized nports with port_idx=CS_MAXPORTS");
+				failures++;
+			}
+		}
+		cfg.ncd_ptab.nports = 1;
+		mod0->ptab = cfg.ncd_ptab;
+		cl.port_idx = 0;
+
+		/* Oversized nprids (> CS_MAXPROV) in chk_sfilter is clamped without OOB read */
+		np.ncd_ftab.nfilts = 1;
+		np.ncd_ftab.filts[0].caid = 0x0100;
+		np.ncd_ftab.filts[0].nprids = CS_MAXPROV + 5;
+		np.ncd_ftab.filts[0].prids[0] = 0x000068;
+		{
+			ECM_REQUEST er_prid;
+			memset(&er_prid, 0, sizeof(er_prid));
+			er_prid.caid = 0x0100;
+			er_prid.prid = 0x000099;
+			if(chk_sfilter(&er_prid, &cfg.ncd_ptab) != 0)
+			{
+				test_failf("chk_sfilter unexpectedly allowed unmatched prid with oversized nprids");
+				failures++;
+			}
+		}
+
+		/* NULL cur_client() in chk_sfilter does not crash */
+		pthread_setspecific(getclient, NULL);
+		ECM_REQUEST er_null;
+		memset(&er_null, 0, sizeof(er_null));
+		er_null.caid = 0x0100;
+		if(chk_sfilter(&er_null, &cfg.ncd_ptab) != 1)
+		{
+			test_failf("chk_sfilter failed with NULL cur_client()");
+			failures++;
+		}
+		pthread_setspecific(getclient, &cl);
+		cl.port_idx = 0;
+
+		cfg.ncd_ptab.ports[0].ncd = NULL;
+		cfg.ncd_ptab.nports = 0;
+		memset(&mod0->ptab, 0, sizeof(mod0->ptab));
+	}
+
+cleanup:
+	if(has_key)
+	{
+		pthread_setspecific(getclient, NULL);
+		pthread_key_delete(getclient);
+		memset(&getclient, 0, sizeof(getclient));
+	}
+	clear_ptab(&cfg.ncd_ptab);
+	cfg.ncd_ptab = saved_ptab;
+	cfg.ncd_mgclient = saved_mgclient;
+	*mod0 = saved_mod0;
+	first_client = saved_first_client;
+	return failures;
+}
+#endif
+
 /* ========================================================================= */
 /*  Entry point                                                              */
 /* ========================================================================= */
@@ -3516,6 +3829,9 @@ int run_all_tests(void)
 	failures += run_suite("reader: card_done lifecycle",   run_cardreader_card_done_tests);
 #endif
 	failures += run_suite("emm: cross-reader cache dispatch", run_emm_cache_dispatch_tests);
+#ifdef MODULE_NEWCAMD
+	failures += run_suite("newcamd: default provid & bounds", run_newcamd_default_provid_tests);
+#endif
 
 	failures += run_suite("crypto: MD5 & MD5-crypt",       run_md5_tests);
 #ifdef TEST_HAS_SHA1

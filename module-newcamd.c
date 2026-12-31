@@ -1473,7 +1473,8 @@ static void newcamd_process_ecm(struct s_client *cl, uint8_t *buf, int32_t len)
 	if(!er->caid)
 	{
 		pi = cl->port_idx;
-		if(cfg.ncd_ptab.nports && cfg.ncd_ptab.nports >= pi && cfg.ncd_ptab.ports[pi].ncd)
+		if(pi >= 0 && pi < cfg.ncd_ptab.nports && pi < CS_MAXPORTS &&
+			cfg.ncd_ptab.ports[pi].ncd && cfg.ncd_ptab.ports[pi].ncd->ncd_ftab.nfilts > 0)
 		{
 			er->caid = cfg.ncd_ptab.ports[pi].ncd->ncd_ftab.filts[0].caid;
 		}
