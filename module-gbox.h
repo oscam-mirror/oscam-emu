@@ -27,6 +27,9 @@
 #define GBOX_VERIFIED_SRC_TTL       60
 #define GBOX_DNS_ERR_TTL             5
 #define GBOX_DEST_UNCONFIRMED_HELLOS 2
+#define GBOX_MAX_HOSTNAME_LEN      128
+#define GBOX_HERE_BUF_SIZE         (12 + GBOX_MAX_HOSTNAME_LEN)
+#define GBOX_GOODNIGHT_BUF_SIZE    256
 
 #define MSG_ECM       0x445C
 #define MSG_CW        0x4844
@@ -144,6 +147,31 @@ struct gbox_data
 	uint8_t cpu_api;
 };
 
+struct gbox_adopt_target
+{
+	IN_ADDR_T ip;
+	uint32_t base_gen;
+	int32_t port;
+	uint8_t is_v4;
+	uint8_t ipv4force;
+	char device[128];
+};
+
+struct gbox_reconnect_state
+{
+	uint32_t req_seq;
+	uint32_t claimed_seq;
+	uint32_t done_seq;
+	uint32_t manual_req;
+	uint32_t manual_claimed;
+	uint32_t manual_done;
+	uint32_t ipchange_seq;
+	time_t last_ipchange_time;
+	uint8_t has_adopt_ip;
+	uint8_t has_ipchange_meta;
+	struct gbox_adopt_target adopt;
+};
+
 struct gbox_peer
 {
 	struct gbox_data gbox;
@@ -156,13 +184,16 @@ struct gbox_peer
 	time_t verified_src_time; // Protected by gbox_peer_addr_lock.
 	time_t last_dns_err_time; // Protected by gbox_peer_addr_lock.
 	uint8_t ipv6_fallback_tried; // Protected by local_gbox_init_lock.
+	uint8_t pending_work; // Protected by local_gbox_init_lock.
+	uint8_t ipv6_fallback_mask; // Protected by local_gbox_init_lock.
+	uint32_t ipv6_fallback_gen; // Protected by local_gbox_init_lock.
+	struct gbox_reconnect_state reconnect_state; // Protected by local_gbox_init_lock.
 	time_t last_hello; // Protected by local_gbox_init_lock.
-	time_t last_ipchange_reconnect; // Protected by local_gbox_init_lock.
 	uint8_t *hostname;
 	uint8_t checkcode[7];
-	int8_t online;
+	int8_t online; // Writes protected by local_gbox_init_lock.
 	uint8_t onlinestat;
-	uint8_t authstat;
+	uint8_t authstat; // Protected by local_gbox_init_lock.
 	uint8_t next_hello;
 	uint8_t gbox_rev;
 	uint8_t crd_crc_change;
@@ -218,8 +249,27 @@ bool gbox_dest_is_confirmed(bool dest_confirmed, uint8_t unanswered_hellos);
 bool gbox_pick_addr(const IN_ADDR_T *addrs, size_t count, int family, const IN_ADDR_T *preferred_ip, IN_ADDR_T *out_ip);
 enum gbox_ip_action gbox_eval_incoming_ip(enum gbox_dns_match incoming_match, bool incoming_is_v4, enum gbox_dns_match proxy_match, bool peer_online, bool dest_confirmed, bool is_reply, bool incoming_was_verified, bool ipv4force, time_t now, time_t last_ipchange_reconnect);
 enum gbox_hello_retry_action gbox_eval_hello_retry(bool initialized, bool online, bool has_user, bool ignored, bool ipv4force, bool ipv6_avail, bool cur_ip_is_v6, bool ipv6_fallback_tried, int64_t elapsed, int64_t reconnect_interval);
+bool gbox_reconnect_try_reserve(struct gbox_reconnect_state *st, bool is_ipchange, time_t now, uint32_t *out_seq);
+bool gbox_reconnect_try_reserve_adopt(struct gbox_reconnect_state *st, time_t now, bool adopt_ip, const struct gbox_adopt_target *target, uint32_t *out_seq);
+void gbox_reconnect_cancel(struct gbox_reconnect_state *st, uint32_t seq, bool is_ipchange);
+bool gbox_reconnect_claim(struct gbox_reconnect_state *st, uint32_t *claimed_seq, bool *claimed_ipchange);
+bool gbox_reconnect_claim_ex(struct gbox_reconnect_state *st, uint32_t *claimed_seq, bool *claimed_ipchange, uint32_t *claimed_manual, bool *out_has_meta, bool *out_has_adopt, struct gbox_adopt_target *out_adopt);
+bool gbox_reader_cfg_matches(const char *dev_a, int32_t port_a, bool ipv4force_a, const char *dev_b, int32_t port_b, bool ipv4force_b);
+bool gbox_keepalive_can_send(bool proxy_alive, bool reader_enabled, bool peer_online, const char *cur_device, int32_t cur_port, bool cur_ipv4force, const char *orig_device, int32_t orig_port, bool orig_ipv4force);
+bool gbox_reconnect_can_apply_adopt(bool has_adopt, uint32_t cur_gen, const struct gbox_adopt_target *target, const char *cur_device, int32_t cur_port, bool cur_ipv4force);
+bool gbox_reconnect_abort_if_stopped(struct s_client *cl, uint32_t claimed_seq, bool claimed_ipchange, uint32_t claimed_manual);
+bool gbox_reconnect_finish_if_cfg_changed(struct s_client *cl, const struct s_reader *rdr, const char *orig_device, int32_t orig_port, bool orig_ipv4force, uint32_t claimed_seq, bool claimed_ipchange, uint32_t claimed_manual);
+bool gbox_reconnect_finish_if_gen_changed(struct s_client *cl, bool gen_unchanged, bool *ipchange_valid, uint32_t claimed_seq, bool claimed_ipchange, uint32_t claimed_manual);
+void gbox_reconnect_complete_ex(struct gbox_reconnect_state *st, uint32_t claimed_seq, bool claimed_ipchange, uint32_t claimed_manual, bool update_throttle, time_t now);
+void gbox_reconnect_complete(struct gbox_reconnect_state *st, uint32_t claimed_seq, bool claimed_ipchange, time_t now);
+void gbox_ipv6_fb_record(uint8_t *fb_mask, uint32_t *fb_gen, uint8_t fb_bit, uint32_t failed_gen);
+bool gbox_ipv6_fb_can_switch(bool cur_is_v4, uint32_t cur_gen, uint32_t failed_gen);
 void gbox_send(struct s_client *cli, uint8_t *buf, int32_t l);
 int8_t gbox_message_header(uint8_t *buf, uint16_t cmd, uint32_t peer_password, uint32_t local_password);
+int32_t gbox_build_here_packet(uint8_t *outbuf, size_t outbuf_sz, uint32_t peer_password, uint32_t local_password, const char *hostname);
+int32_t gbox_build_goodnight_packet(uint8_t *outbuf, size_t outbuf_sz, uint32_t peer_password, uint32_t local_password, const char *hostname);
+int16_t read_cards_from_hello(uint8_t *ptr, uint8_t *len, CAIDTAB *ctab, uint8_t maxdist, struct gbox_peer *peer);
+int32_t gbox_cmd_hello_rcvd(struct s_client *cli, uint8_t *data, int32_t n);
 void gbox_free_cards_pending(ECM_REQUEST *er);
 void gbox_send_good_night(void);
 void gbox_send_goodbye(struct s_client *cli);

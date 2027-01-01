@@ -53,6 +53,7 @@
 #include "oscam-net.h"
 #ifdef MODULE_GBOX
 #include "module-gbox.h"
+#include "module-gbox-cards.h"
 #include "module-gbox-helper.h"
 #endif
 #ifdef WITH_CARDREADER
@@ -4871,6 +4872,1145 @@ static int run_gbox_network_policy_tests(void)
 		}
 	}
 
+	/* 5. Reconnect state machine: atomic reservation, completion throttle, manual/IP-change overlap, cancel */
+	{
+		struct gbox_reconnect_state st;
+		uint32_t seq1 = 0, seq2 = 0, seq3 = 0, seq4 = 0, claimed = 0;
+		bool is_ipc = false;
+		memset(&st, 0, sizeof(st));
+
+		/* Initial IP-change reservation succeeds and coalesces concurrent IP-change attempts */
+		if(!gbox_reconnect_try_reserve(&st, true, 1000, &seq1) || seq1 != 1)
+		{
+			test_failf("reconnect_try_reserve(first ipchange) failed");
+			failures++;
+		}
+		if(gbox_reconnect_try_reserve(&st, true, 1020, &seq2))
+		{
+			test_failf("reconnect_try_reserve() allowed concurrent in-flight ipchange");
+			failures++;
+		}
+
+		/* Claiming and completing after 8s slow DNS refreshes completion timestamp to 1008 */
+		if(!gbox_reconnect_claim(&st, &claimed, &is_ipc) || claimed != seq1 || !is_ipc)
+		{
+			test_failf("reconnect_claim(ipchange) mismatch (claimed=%u, ipc=%d)", claimed, is_ipc);
+			failures++;
+		}
+		gbox_reconnect_complete(&st, claimed, is_ipc, 1008);
+
+		/* Post-completion throttle window: +9s after completion (1017) blocked even if caller started at 1000 */
+		if(gbox_reconnect_try_reserve(&st, true, 1017, &seq2))
+		{
+			test_failf("reconnect_try_reserve(+9s after completion) was not throttled");
+			failures++;
+		}
+		if(!gbox_reconnect_try_reserve(&st, true, 1018, &seq2) || seq2 != 2)
+		{
+			test_failf("reconnect_try_reserve(+10s after completion) failed");
+			failures++;
+		}
+		if(!gbox_reconnect_claim(&st, &claimed, &is_ipc) || claimed != seq2 || !is_ipc)
+		{
+			test_failf("reconnect_claim(second ipchange) failed");
+			failures++;
+		}
+		gbox_reconnect_complete(&st, claimed, is_ipc, 1020);
+
+		/* Overlapping manual reconnect (executing) + newly queued IP-change reconnect */
+		if(!gbox_reconnect_try_reserve(&st, false, 2000, &seq3) ||
+		   !gbox_reconnect_claim(&st, &claimed, &is_ipc) || claimed != seq3 || is_ipc)
+		{
+			test_failf("manual reconnect reserve/claim failed");
+			failures++;
+		}
+		if(!gbox_reconnect_try_reserve(&st, true, 2001, &seq4) || seq4 != seq3 + 1)
+		{
+			test_failf("ipchange reserve during in-flight manual reconnect failed");
+			failures++;
+		}
+		/* Completing the manual reconnect must NOT clear ipchange_seq or overwrite last_ipchange_time */
+		gbox_reconnect_complete(&st, seq3, false, 2002);
+		if(st.ipchange_seq != seq4 || st.last_ipchange_time != 1020)
+		{
+			test_failf("manual reconnect completion clobbered queued ipchange state");
+			failures++;
+		}
+		/* Worker next claims the queued IP-change request and completes it at 2009 */
+		if(!gbox_reconnect_claim(&st, &claimed, &is_ipc) || claimed != seq4 || !is_ipc)
+		{
+			test_failf("queued ipchange was not claimed after manual reconnect finished");
+			failures++;
+		}
+		gbox_reconnect_complete(&st, claimed, is_ipc, 2009);
+		if(st.ipchange_seq != 0 || st.last_ipchange_time != 2009 ||
+		   gbox_reconnect_try_reserve(&st, true, 2018, NULL) ||
+		   !gbox_reconnect_try_reserve(&st, true, 2019, &seq1))
+		{
+			test_failf("ipchange completion after manual overlap failed throttle check");
+			failures++;
+		}
+
+		/* Failed scheduling cancel: clears pending AND preserves prior completion timestamp for immediate retry */
+		gbox_reconnect_cancel(&st, seq1, true);
+		if(gbox_reconnect_claim(&st, &claimed, &is_ipc) || st.ipchange_seq != 0 || st.last_ipchange_time != 2009)
+		{
+			test_failf("reconnect_cancel(sole ipchange) left pending state or clobbered completion time");
+			failures++;
+		}
+		if(!gbox_reconnect_try_reserve(&st, true, 2019, &seq1))
+		{
+			test_failf("immediate retry after canceled ipchange reservation was unexpectedly throttled");
+			failures++;
+		}
+		gbox_reconnect_cancel(&st, seq1, true);
+
+		/* Superseded cancel must not clobber newer concurrent request */
+		if(!gbox_reconnect_try_reserve(&st, false, 3000, &seq1) ||
+		   !gbox_reconnect_try_reserve(&st, true, 3000, &seq2))
+		{
+			test_failf("setup for superseded cancel test failed");
+			failures++;
+		}
+		gbox_reconnect_cancel(&st, seq1, false);
+		if(!gbox_reconnect_claim(&st, &claimed, &is_ipc) || claimed != seq2 || !is_ipc)
+		{
+			test_failf("superseded manual cancel clobbered newer ipchange request");
+			failures++;
+		}
+		gbox_reconnect_complete(&st, claimed, is_ipc, 3005);
+
+		/* Cancelling a newer manual request must NOT drop an earlier queued unclaimed ipchange request */
+		if(!gbox_reconnect_try_reserve(&st, true, 3020, &seq1) ||
+		   !gbox_reconnect_try_reserve(&st, false, 3020, &seq2))
+		{
+			test_failf("setup for earlier-queued preservation test failed");
+			failures++;
+		}
+		gbox_reconnect_cancel(&st, seq2, false);
+		if(!gbox_reconnect_claim(&st, &claimed, &is_ipc) || claimed != seq1 || !is_ipc)
+		{
+			test_failf("cancelling newer manual request dropped earlier queued ipchange");
+			failures++;
+		}
+		/* Cancelling a request already claimed by worker is a no-op */
+		gbox_reconnect_cancel(&st, seq1, true);
+		/* Every claimed sequence must be completed; before completion, claim sees it as still pending */
+		if(!gbox_reconnect_claim(&st, &claimed, &is_ipc) || claimed != seq1 || !is_ipc)
+		{
+			test_failf("uncompleted claimed sequence was unexpectedly cleared before completion");
+			failures++;
+		}
+		gbox_reconnect_complete(&st, claimed, is_ipc, 3025);
+		if(st.last_ipchange_time != 3025 || st.ipchange_seq != 0 || gbox_reconnect_claim(&st, &claimed, &is_ipc))
+		{
+			test_failf("cancel after claim corrupted completion state");
+			failures++;
+		}
+
+		/* Atomic IP-change destination adoption: published with reservation, base generation, and reader config */
+		struct gbox_adopt_target adopt_in;
+		struct gbox_adopt_target adopt_out;
+		memset(&adopt_in, 0, sizeof(adopt_in));
+		cs_inet_addr("203.0.113.55", &adopt_in.ip);
+		adopt_in.base_gen = 10;
+		adopt_in.port = 12345;
+		adopt_in.is_v4 = 1;
+		adopt_in.ipv4force = 0;
+		cs_strncpy(adopt_in.device, "peer.example.test", sizeof(adopt_in.device));
+		uint32_t claimed_manual = 0;
+		bool has_meta = false;
+		bool has_adopt = false;
+		if(!gbox_reconnect_try_reserve_adopt(&st, 4000, true, &adopt_in, &seq1) ||
+		   !st.has_adopt_ip || !st.has_ipchange_meta || st.adopt.base_gen != 10 || strcmp(st.adopt.device, "peer.example.test") != 0)
+		{
+			test_failf("reserve_adopt failed to store adopted IP, generation, and config atomically");
+			failures++;
+		}
+		/* Cancelled reservation clears pending seq, metadata, and adopted target without mutating live peer */
+		gbox_reconnect_cancel(&st, seq1, true);
+		if(st.has_adopt_ip || st.has_ipchange_meta || gbox_reconnect_claim_ex(&st, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out))
+		{
+			test_failf("cancel of reserve_adopt left stale adopted target or pending seq");
+			failures++;
+		}
+		/* Manual reconnect running concurrently does NOT consume a queued IP-change's adopted target */
+		if(!gbox_reconnect_try_reserve(&st, false, 4010, &seq1) ||
+		   !gbox_reconnect_claim_ex(&st, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out) ||
+		   is_ipc || !claimed_manual || has_meta || has_adopt)
+		{
+			test_failf("manual claim unexpectedly reported ipchange or missing manual token");
+			failures++;
+		}
+		adopt_in.base_gen = 12;
+		if(!gbox_reconnect_try_reserve_adopt(&st, 4011, true, &adopt_in, &seq2))
+		{
+			test_failf("reserve_adopt while manual reconnect in flight failed");
+			failures++;
+		}
+		/* Superseded manual reservation + cancel must NOT clear queued IP-change adopt target or leave manual_req pending */
+		if(!gbox_reconnect_try_reserve(&st, false, 4011, &seq3))
+		{
+			test_failf("manual reserve after reserve_adopt failed");
+			failures++;
+		}
+		gbox_reconnect_cancel(&st, seq3, false);
+		gbox_reconnect_complete_ex(&st, seq1, false, claimed_manual, true, 4012);
+		if(!gbox_reconnect_claim_ex(&st, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out) ||
+		   claimed != seq2 || !is_ipc || claimed_manual != 0 || !has_meta || !has_adopt || !adopt_out.is_v4 ||
+		   adopt_out.base_gen != 12 || adopt_out.port != 12345 || strcmp(adopt_out.device, "peer.example.test") != 0 ||
+		   !IP_EQUAL(adopt_out.ip, adopt_in.ip) || st.has_adopt_ip || st.has_ipchange_meta)
+		{
+			test_failf("ipchange claim_ex did not deliver and consume adopted target atomically");
+			failures++;
+		}
+		/* Stale destination & config guard: rejects gen change, device change, port change, or ipv4force change */
+		if(!gbox_reconnect_can_apply_adopt(has_adopt, 12, &adopt_out, "peer.example.test", 12345, false) ||
+		   gbox_reconnect_can_apply_adopt(has_adopt, 13, &adopt_out, "peer.example.test", 12345, false) ||
+		   gbox_reconnect_can_apply_adopt(has_adopt, 12, &adopt_out, "other.example.test", 12345, false) ||
+		   gbox_reconnect_can_apply_adopt(has_adopt, 12, &adopt_out, "peer.example.test", 54321, false) ||
+		   gbox_reconnect_can_apply_adopt(has_adopt, 12, &adopt_out, "peer.example.test", 12345, true) ||
+		   gbox_reconnect_can_apply_adopt(false, 12, &adopt_out, "peer.example.test", 12345, false))
+		{
+			test_failf("gbox_reconnect_can_apply_adopt failed generation/config guard");
+			failures++;
+		}
+		gbox_reconnect_complete_ex(&st, claimed, is_ipc, claimed_manual, true, 4015);
+
+		/* Non-adoption IP-change still carries metadata (base_gen/config); coalescing with an independent manual
+		 * reconnect preserves claimed_manual so stale IP-change does not drop manual reconnect or consume throttle */
+		adopt_in.base_gen = 20;
+		if(!gbox_reconnect_try_reserve_adopt(&st, 4030, false, &adopt_in, &seq1) ||
+		   !gbox_reconnect_try_reserve(&st, false, 4030, &seq2))
+		{
+			test_failf("non-adopt ipchange + manual coalescing setup failed");
+			failures++;
+		}
+		if(!gbox_reconnect_claim_ex(&st, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out) ||
+		   claimed != seq2 || !is_ipc || !claimed_manual || !has_meta || has_adopt || adopt_out.base_gen != 20)
+		{
+			test_failf("coalesced non-adopt ipchange + manual claim did not preserve both manual token and metadata");
+			failures++;
+		}
+		/* Complete without updating throttle (simulating stale ipchange + valid manual reconnect) */
+		gbox_reconnect_complete_ex(&st, claimed, is_ipc, claimed_manual, false, 4031);
+		if(st.last_ipchange_time != 4015 || st.ipchange_seq != 0 ||
+		   gbox_reconnect_claim_ex(&st, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out))
+		{
+			test_failf("discarded stale ipchange unexpectedly updated throttle or left work pending");
+			failures++;
+		}
+
+		/* Out-of-order double manual cancel clears pending state completely */
+		if(!gbox_reconnect_try_reserve(&st, false, 4050, &seq1) ||
+		   !gbox_reconnect_try_reserve(&st, false, 4050, &seq2))
+		{
+			test_failf("double manual reserve setup failed");
+			failures++;
+		}
+		gbox_reconnect_cancel(&st, seq1, false);
+		gbox_reconnect_cancel(&st, seq2, false);
+		if(gbox_reconnect_claim_ex(&st, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out))
+		{
+			test_failf("out-of-order double manual cancel left work pending");
+			failures++;
+		}
+
+		/* Worker dispatch loop, production kill-abort completion, and post-DNS config-change discard guards:
+		 * 1) Killed proxy enters dispatch loop and exits immediately before claiming pending reconnect.
+		 * 2) Production gbox_reconnect_abort_if_stopped() completes a claimed sequence when kill is set.
+		 * 3) Production gbox_reconnect_finish_if_cfg_changed() discards stale reconnect when reader device/port changes
+		 *    during DNS without consuming the IP-change throttle window, leaving a newer queued reconnect claimable.
+		 * 4) Live worker with disabled reader drains pending work items and exits loop cleanly. */
+		struct s_reader loop_rdr;
+		struct s_client loop_cli;
+		struct gbox_peer loop_peer;
+		memset(&loop_rdr, 0, sizeof(loop_rdr));
+		memset(&loop_cli, 0, sizeof(loop_cli));
+		memset(&loop_peer, 0, sizeof(loop_peer));
+		cs_lock_create(__func__, &loop_peer.lock, "test_gbox_peer_lock", 5000);
+		loop_rdr.typ = R_GBOX;
+		cs_strncpy(loop_rdr.device, "old.example.test", sizeof(loop_rdr.device));
+		loop_rdr.r_port = 1111;
+		loop_cli.reader = &loop_rdr;
+		loop_cli.gbox = &loop_peer;
+		loop_cli.kill = 1;
+		gbox_reconnect_try_reserve(&loop_peer.reconnect_state, false, 4100, &seq1);
+		gbox_send_reader_hello(&loop_cli);
+		if(loop_peer.reconnect_state.claimed_seq != 0 || loop_peer.reconnect_state.done_seq != 0)
+		{
+			test_failf("killed proxy did not exit dispatch loop before claiming");
+			failures++;
+		}
+		/* Exercise production post-claim kill-abort path directly */
+		if(!gbox_reconnect_claim_ex(&loop_peer.reconnect_state, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out) ||
+		   claimed != seq1)
+		{
+			test_failf("expected pending reconnect claim before kill-abort completion");
+			failures++;
+		}
+		loop_cli.kill = 0;
+		if(gbox_reconnect_abort_if_stopped(&loop_cli, claimed, is_ipc, claimed_manual))
+		{
+			test_failf("gbox_reconnect_abort_if_stopped unexpectedly aborted live proxy");
+			failures++;
+		}
+		loop_cli.kill = 1;
+		if(!gbox_reconnect_abort_if_stopped(&loop_cli, claimed, is_ipc, claimed_manual))
+		{
+			test_failf("gbox_reconnect_abort_if_stopped did not abort killed proxy");
+			failures++;
+		}
+		if(loop_peer.reconnect_state.done_seq != seq1 ||
+		   gbox_reconnect_claim_ex(&loop_peer.reconnect_state, &claimed, &is_ipc, NULL, NULL, NULL, NULL))
+		{
+			test_failf("production kill-abort path did not complete claimed reconnect");
+			failures++;
+		}
+		/* Exercise production post-DNS config-change discard path directly */
+		loop_cli.kill = 0;
+		gbox_reconnect_try_reserve(&loop_peer.reconnect_state, true, 4200, &seq1);
+		if(!gbox_reconnect_claim_ex(&loop_peer.reconnect_state, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out) ||
+		   claimed != seq1 || !is_ipc)
+		{
+			test_failf("setup for post-DNS config-change discard test failed");
+			failures++;
+		}
+		if(gbox_reconnect_finish_if_cfg_changed(&loop_cli, &loop_rdr, "old.example.test", 1111, false, claimed, is_ipc, claimed_manual))
+		{
+			test_failf("gbox_reconnect_finish_if_cfg_changed triggered when config was unchanged");
+			failures++;
+		}
+		/* Simulate WebIf changing reader device & port and queueing a fresh manual reconnect during DNS */
+		cs_strncpy(loop_rdr.device, "new.example.test", sizeof(loop_rdr.device));
+		loop_rdr.r_port = 2222;
+		gbox_reconnect_try_reserve(&loop_peer.reconnect_state, false, 4201, &seq2);
+		if(!gbox_reconnect_finish_if_cfg_changed(&loop_cli, &loop_rdr, "old.example.test", 1111, false, claimed, is_ipc, claimed_manual))
+		{
+			test_failf("gbox_reconnect_finish_if_cfg_changed did not discard reconnect after config change");
+			failures++;
+		}
+		/* Stale seq1 completed without consuming throttle, while new config's seq2 remains claimable */
+		if(loop_peer.reconnect_state.done_seq != seq1 || loop_peer.reconnect_state.last_ipchange_time != 0 ||
+		   !gbox_reconnect_claim_ex(&loop_peer.reconnect_state, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out) ||
+		   claimed != seq2 || is_ipc || !claimed_manual)
+		{
+			test_failf("post-DNS config-change discard corrupted throttle or lost updated reconnect");
+			failures++;
+		}
+		gbox_reconnect_complete_ex(&loop_peer.reconnect_state, claimed, is_ipc, claimed_manual, true, 4202);
+		/* Exercise production post-DNS generation-change guard directly:
+		 * (a) Pure IP-change whose addr_gen changed during DNS is discarded without consuming throttle.
+		 * (b) Coalesced IP-change + manual request keeps the manual reconnect running while clearing ipchange_valid. */
+		if(!gbox_reconnect_try_reserve(&loop_peer.reconnect_state, true, 4250, &seq1) ||
+		   !gbox_reconnect_claim_ex(&loop_peer.reconnect_state, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out) ||
+		   claimed != seq1 || !is_ipc || claimed_manual != 0)
+		{
+			test_failf("setup for post-DNS gen-change discard test failed");
+			failures++;
+		}
+		bool ipc_valid = true;
+		if(gbox_reconnect_finish_if_gen_changed(&loop_cli, true, &ipc_valid, claimed, is_ipc, claimed_manual) || !ipc_valid)
+		{
+			test_failf("gbox_reconnect_finish_if_gen_changed triggered when gen was unchanged");
+			failures++;
+		}
+		if(!gbox_reconnect_finish_if_gen_changed(&loop_cli, false, &ipc_valid, claimed, is_ipc, claimed_manual) ||
+		   ipc_valid || loop_peer.reconnect_state.done_seq != seq1 || loop_peer.reconnect_state.last_ipchange_time != 0)
+		{
+			test_failf("post-DNS gen-change did not discard pure IP-change without consuming throttle");
+			failures++;
+		}
+		if(!gbox_reconnect_try_reserve(&loop_peer.reconnect_state, true, 4260, &seq1) ||
+		   !gbox_reconnect_try_reserve(&loop_peer.reconnect_state, false, 4260, &seq2) ||
+		   !gbox_reconnect_claim_ex(&loop_peer.reconnect_state, &claimed, &is_ipc, &claimed_manual, &has_meta, &has_adopt, &adopt_out) ||
+		   claimed != seq2 || !is_ipc || !claimed_manual)
+		{
+			test_failf("setup for post-DNS gen-change coalesced manual test failed");
+			failures++;
+		}
+		ipc_valid = true;
+		if(gbox_reconnect_finish_if_gen_changed(&loop_cli, false, &ipc_valid, claimed, is_ipc, claimed_manual) ||
+		   ipc_valid || loop_peer.reconnect_state.done_seq == seq2)
+		{
+			test_failf("post-DNS gen-change dropped coalesced manual reconnect or left ipchange_valid set");
+			failures++;
+		}
+		gbox_reconnect_complete_ex(&loop_peer.reconnect_state, claimed, is_ipc, claimed_manual, ipc_valid, 4261);
+		if(loop_peer.reconnect_state.done_seq != seq2 || loop_peer.reconnect_state.last_ipchange_time != 0)
+		{
+			test_failf("coalesced manual completion after stale ipchange consumed throttle");
+			failures++;
+		}
+		/* Reader config comparison & online keepalive send guards:
+		 * - Unchanged config permits cached-address keepalive send even if DNS failed.
+		 * - Changed device, port, or ipv4force suppresses keepalive send. */
+		if(!gbox_reader_cfg_matches("host.test", 1234, false, "host.test", 1234, false) ||
+		   gbox_reader_cfg_matches("host.test", 1234, false, "other.test", 1234, false) ||
+		   gbox_reader_cfg_matches("host.test", 1234, false, "host.test", 4321, false) ||
+		   gbox_reader_cfg_matches("host.test", 1234, false, "host.test", 1234, true))
+		{
+			test_failf("gbox_reader_cfg_matches failed config comparison");
+			failures++;
+		}
+		if(!gbox_keepalive_can_send(true, true, true, "host.test", 1234, false, "host.test", 1234, false) ||
+		   gbox_keepalive_can_send(true, true, true, "other.test", 1234, false, "host.test", 1234, false) ||
+		   gbox_keepalive_can_send(true, true, true, "host.test", 4321, false, "host.test", 1234, false) ||
+		   gbox_keepalive_can_send(true, true, true, "host.test", 1234, true, "host.test", 1234, false) ||
+		   gbox_keepalive_can_send(false, true, true, "host.test", 1234, false, "host.test", 1234, false) ||
+		   gbox_keepalive_can_send(true, false, true, "host.test", 1234, false, "host.test", 1234, false) ||
+		   gbox_keepalive_can_send(true, true, false, "host.test", 1234, false, "host.test", 1234, false))
+		{
+			test_failf("gbox_keepalive_can_send failed keepalive suppression/allow guard");
+			failures++;
+		}
+		/* End-to-end worker execution: stale IP-change (gen or config mismatch, with no manual request)
+		 * is discarded by gbox_send_reader_hello() -> gbox_reconnect_peer_run() without touching peer IP,
+		 * resetting peer state, performing DNS, or consuming the throttle window. */
+		loop_cli.kill = 0;
+		loop_rdr.enable = 1;
+		loop_peer.initialized = 1;
+		loop_peer.online = 1;
+		loop_peer.addr_gen = 5;
+		IN_ADDR_T keep_ip;
+		cs_inet_addr("198.51.100.77", &keep_ip);
+		IP_ASSIGN(loop_cli.ip, keep_ip);
+		struct gbox_adopt_target stale_target;
+		memset(&stale_target, 0, sizeof(stale_target));
+		cs_inet_addr("203.0.113.99", &stale_target.ip);
+		stale_target.base_gen = 4; /* stale generation (cur is 5) */
+		stale_target.port = 2222;
+		stale_target.is_v4 = 1;
+		cs_strncpy(stale_target.device, "new.example.test", sizeof(stale_target.device));
+		if(!gbox_reconnect_try_reserve_adopt(&loop_peer.reconnect_state, 4300, true, &stale_target, &seq1))
+		{
+			test_failf("setup for end-to-end stale ipchange worker test failed");
+			failures++;
+		}
+		gbox_send_reader_hello(&loop_cli);
+		if(loop_peer.reconnect_state.done_seq != seq1 || loop_peer.reconnect_state.last_ipchange_time != 0 ||
+		   !IP_EQUAL(loop_cli.ip, keep_ip) || loop_peer.addr_gen != 5 || !loop_peer.online)
+		{
+			test_failf("worker did not cleanly discard stale-gen ipchange without side effects");
+			failures++;
+		}
+		/* Same end-to-end check for non-adopt IP-change whose reader config changed before worker ran */
+		stale_target.base_gen = 5;
+		cs_strncpy(stale_target.device, "stale.example.test", sizeof(stale_target.device));
+		if(!gbox_reconnect_try_reserve_adopt(&loop_peer.reconnect_state, 4305, false, &stale_target, &seq2))
+		{
+			test_failf("setup for end-to-end stale-config non-adopt ipchange test failed");
+			failures++;
+		}
+		gbox_send_reader_hello(&loop_cli);
+		if(loop_peer.reconnect_state.done_seq != seq2 || loop_peer.reconnect_state.last_ipchange_time != 0 ||
+		   !IP_EQUAL(loop_cli.ip, keep_ip) || loop_peer.addr_gen != 5 || !loop_peer.online)
+		{
+			test_failf("worker did not cleanly discard stale-config non-adopt ipchange");
+			failures++;
+		}
+		/* Live worker with disabled reader drains card-update/HERE work bits and exits loop cleanly */
+		loop_cli.kill = 0;
+		loop_rdr.enable = 0;
+		loop_peer.initialized = 1;
+		loop_peer.online = 1;
+		loop_peer.pending_work = 0x38;
+		gbox_send_reader_hello(&loop_cli);
+		if(loop_peer.pending_work != 0)
+		{
+			test_failf("worker dispatch loop did not drain pending work on disabled reader");
+			failures++;
+		}
+		cs_lock_destroy(__func__, &loop_peer.lock);
+
+		/* Deferred IPv6->IPv4 fallback generation tracking and stale-gen rejection */
+		uint8_t fb_mask = 0;
+		uint32_t fb_gen = 0;
+		gbox_ipv6_fb_record(&fb_mask, &fb_gen, 0x01, 5);
+		gbox_ipv6_fb_record(&fb_mask, &fb_gen, 0x04, 5);
+		if(fb_mask != 0x05 || fb_gen != 5)
+		{
+			test_failf("gbox_ipv6_fb_record did not coalesce same-generation bits");
+			failures++;
+		}
+		/* Older generation failure must not clobber newer generation */
+		gbox_ipv6_fb_record(&fb_mask, &fb_gen, 0x08, 4);
+		if(fb_mask != 0x05 || fb_gen != 5)
+		{
+			test_failf("gbox_ipv6_fb_record allowed stale generation to overwrite newer mask");
+			failures++;
+		}
+		/* Newer generation resets stale mask */
+		gbox_ipv6_fb_record(&fb_mask, &fb_gen, 0x02, 6);
+		if(fb_mask != 0x02 || fb_gen != 6)
+		{
+			test_failf("gbox_ipv6_fb_record did not reset mask on newer generation");
+			failures++;
+		}
+		/* Wraparound generation handling (0xFFFFFFFF -> 0) */
+		fb_mask = 0;
+		fb_gen = 0;
+		gbox_ipv6_fb_record(&fb_mask, &fb_gen, 0x01, 0xFFFFFFFFu);
+		gbox_ipv6_fb_record(&fb_mask, &fb_gen, 0x02, 0u);
+		if(fb_mask != 0x02 || fb_gen != 0u)
+		{
+			test_failf("gbox_ipv6_fb_record failed wraparound comparison");
+			failures++;
+		}
+		/* Stale generation must not switch a newer IPv6 destination */
+		if(!gbox_ipv6_fb_can_switch(false, 6, 6) ||
+		   gbox_ipv6_fb_can_switch(false, 7, 6) ||
+		   gbox_ipv6_fb_can_switch(true, 6, 6))
+		{
+			test_failf("gbox_ipv6_fb_can_switch failed generation/family guard");
+			failures++;
+		}
+	}
+
+	return failures;
+}
+
+static int run_gbox_hello_bounds_tests(void)
+{
+	int failures = 0;
+
+	init_gbox_cards_list();
+
+	struct gbox_peer peer;
+	struct s_reader rdr;
+	struct s_client cli;
+	memset(&peer, 0, sizeof(peer));
+	memset(&rdr, 0, sizeof(rdr));
+	memset(&cli, 0, sizeof(cli));
+	peer.gbox.id = 0x1234;
+	cs_strncpy(rdr.label, "gbox_test", sizeof(rdr.label));
+	cs_strncpy(rdr.device, "peer.example.test", sizeof(rdr.device));
+	rdr.gbox_maxdist = 2;
+	cli.typ = 'p';
+	cli.gbox = &peer;
+	cli.reader = &rdr;
+
+	/* 1. read_cards_from_hello(): invalid arguments, empty input, truncated headers & counts */
+	{
+		CAIDTAB ctab;
+		memset(&ctab, 0, sizeof(ctab));
+		uint8_t dummy[16] = { 0 };
+
+		if(read_cards_from_hello(NULL, dummy, &ctab, 2, &peer) >= 0 ||
+		   read_cards_from_hello(dummy, NULL, &ctab, 2, &peer) >= 0 ||
+		   read_cards_from_hello(dummy, dummy, NULL, 2, &peer) >= 0 ||
+		   read_cards_from_hello(dummy + 4, dummy, &ctab, 2, &peer) >= 0)
+		{
+			test_failf("read_cards_from_hello() accepted NULL or inverted pointers");
+			failures++;
+		}
+
+		if(read_cards_from_hello(dummy, dummy, &ctab, 2, &peer) != 0)
+		{
+			test_failf("read_cards_from_hello(empty) did not return 0");
+			failures++;
+		}
+
+		/* Truncated provider headers (1..4 bytes) */
+		size_t tlen;
+		for(tlen = 1; tlen <= 4; tlen++)
+		{
+			if(read_cards_from_hello(dummy, dummy + tlen, &ctab, 2, &peer) >= 0)
+			{
+				test_failf("read_cards_from_hello() accepted %zu-byte truncated provider header", tlen);
+				failures++;
+			}
+		}
+
+		/* Matching CAID with card count exceeding remaining bytes */
+		uint8_t trunc_match[] = { 0x05, 0x00, 0x03, 0x28, 0x01, 0x01, 0x11, 0x12 }; /* 8 bytes, needs 9 */
+		if(read_cards_from_hello(trunc_match, trunc_match + sizeof(trunc_match), &ctab, 2, &peer) >= 0)
+		{
+			test_failf("read_cards_from_hello() accepted truncated matching card entry");
+			failures++;
+		}
+
+		uint8_t huge_cnt[] = { 0x05, 0x00, 0x03, 0x28, 0xFF, 0x01, 0x11, 0x12, 0x34 };
+		if(read_cards_from_hello(huge_cnt, huge_cnt + sizeof(huge_cnt), &ctab, 2, &peer) >= 0)
+		{
+			test_failf("read_cards_from_hello() accepted card_count=255 in 9-byte buffer");
+			failures++;
+		}
+
+		/* Skipped CAID (filtered out by ctab) must still enforce card count bounds */
+		char ctab_str[] = "0500,98C0";
+		chk_caidtab(ctab_str, &ctab);
+		uint8_t trunc_skip[] = { 0x01, 0x00, 0x00, 0x68, 0x02, 0x01, 0x11, 0x12, 0x34 }; /* needs 13 bytes */
+		if(read_cards_from_hello(trunc_skip, trunc_skip + sizeof(trunc_skip), &ctab, 2, &peer) >= 0)
+		{
+			test_failf("read_cards_from_hello() accepted truncated skipped-CAID block");
+			failures++;
+		}
+
+		/* Valid block followed by truncated block must fail atomically without adding cards */
+		uint8_t partial[] = {
+			0x05, 0x00, 0x03, 0x28, 0x01, 0x01, 0x21, 0xAA, 0xBB, /* valid */
+			0x05, 0x00, 0x04, 0x00, 0x02, 0x02, 0x21, 0xCC, 0xDD  /* missing 2nd card */
+		};
+		if(read_cards_from_hello(partial, partial + sizeof(partial), &ctab, 2, &peer) >= 0 ||
+		   gbox_count_peer_cards(peer.gbox.id) != 0)
+		{
+			test_failf("read_cards_from_hello() added cards from partially malformed list");
+			failures++;
+		}
+
+		/* Valid multi-provider payload: matched + maxdist filter + high-bit CAID + skipped CAID + 0-card provider */
+		uint8_t valid_cards[] = {
+			0x05, 0x00, 0x03, 0x28, 0x02,
+				0x01, 0x21, 0x11, 0x11, /* dist=1 <= 2 (accepted) */
+				0x02, 0x25, 0x11, 0x12, /* dist=5 > 2 (filtered by maxdist) */
+			0x98, 0xC0, 0x00, 0x00, 0x01, /* high-bit CAID (tests unsigned shift) */
+				0x03, 0x22, 0x22, 0x22, /* dist=2 <= 2 (accepted) */
+			0x01, 0x00, 0x00, 0x68, 0x02, /* skipped by ctab */
+				0x01, 0x21, 0x33, 0x33,
+				0x02, 0x21, 0x33, 0x34,
+			0x18, 0x30, 0x00, 0x00, 0x00  /* 0-card provider entry */
+		};
+		int16_t cnt = read_cards_from_hello(valid_cards, valid_cards + sizeof(valid_cards), &ctab, 2, &peer);
+		if(cnt != 5 || gbox_count_peer_cards(peer.gbox.id) != 2)
+		{
+			test_failf("read_cards_from_hello(valid): cnt=%d (expected 5), peer_cards=%u (expected 2)",
+				(int)cnt, (unsigned)gbox_count_peer_cards(peer.gbox.id));
+			failures++;
+		}
+
+		caidtab_clear(&ctab);
+		gbox_delete_cards(GBOX_DELETE_FROM_PEER, peer.gbox.id);
+		if(gbox_count_peer_cards(peer.gbox.id) != 0)
+		{
+			test_failf("gbox_delete_cards() failed to remove peer cards");
+			failures++;
+		}
+	}
+
+	/* 2. gbox_cmd_hello_rcvd(): footer/hostname bounds, card bounds, MSG_HELLO vs MSG_HELLO1, non-first packets */
+	{
+		uint8_t buf[RECEIVE_BUFFER_SIZE];
+		int32_t len;
+
+		/* Reject NULL / short / oversized inputs */
+		memset(buf, 0, sizeof(buf));
+		if(gbox_cmd_hello_rcvd(NULL, buf, 22) >= 0 ||
+		   gbox_cmd_hello_rcvd(&cli, NULL, 22) >= 0 ||
+		   gbox_cmd_hello_rcvd(&cli, buf, 11) >= 0 ||
+		   gbox_cmd_hello_rcvd(&cli, buf, RECEIVE_BUFFER_SIZE + 1) >= 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd() accepted NULL or out-of-range length");
+			failures++;
+		}
+
+		/* Pre-populate peer state to confirm malformed first packets do not mutate it */
+		const uint8_t sentinel_cc[7] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 };
+		memcpy(peer.checkcode, sentinel_cc, 7);
+		peer.gbox.minor_version = 0x2A;
+		peer.gbox.cpu_api = 0x61;
+		peer.next_hello = 0;
+		peer.hostname = (uint8_t *)cs_strdup("orig");
+
+		/* MSG_HELLO1 first packet too short for 10-byte footer (header_len=12, needs >= 22) */
+		memset(buf, 0, 32);
+		gbox_message_header(buf, MSG_HELLO1, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x00;
+		if(gbox_cmd_hello_rcvd(&cli, buf, 21) >= 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO1, len=21) accepted truncated first packet");
+			failures++;
+		}
+
+		/* MSG_HELLO1 first packet with hostname_len=255 and off-by-one hostname_len */
+		memset(buf, 0, 32);
+		gbox_message_header(buf, MSG_HELLO1, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x00;
+		buf[25] = 255;
+		if(gbox_cmd_hello_rcvd(&cli, buf, 26) >= 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO1) accepted hostname_len=255");
+			failures++;
+		}
+		buf[25] = 5; /* payload_len=26, header_len=12 -> max hostname_len is 26-12-10=4 */
+		if(gbox_cmd_hello_rcvd(&cli, buf, 26) >= 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO1) accepted off-by-one hostname_len=5 in 26-byte packet");
+			failures++;
+		}
+
+		/* Compressed MSG_HELLO first packet too short for 10-byte footer (header_len=12, unpacked=21) */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x00;
+		len = 21;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) >= 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO, unpacked=21) accepted truncated first packet");
+			failures++;
+		}
+
+		/* Compressed MSG_HELLO first packet with off-by-one hostname_len (unpacked=26, max host=4, send 5) */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x00;
+		buf[25] = 5;
+		len = 26;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) >= 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO) accepted off-by-one hostname_len");
+			failures++;
+		}
+
+		/* Compressed MSG_HELLO first packet with valid footer but truncated card payload (4 bytes of cards) */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x00;
+		buf[12] = 0x05; buf[13] = 0x00; buf[14] = 0x03; buf[15] = 0x28; /* truncated 4-byte card header */
+		buf[25] = 0; /* hostname_len=0 -> footer at [16..25], cards at [12..16) */
+		len = 26;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) >= 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO) accepted truncated card section");
+			failures++;
+		}
+
+		/* Confirm peer state was untouched by all rejected malformed packets */
+		if(!peer.hostname || strcmp((char *)peer.hostname, "orig") != 0 ||
+		   memcmp(peer.checkcode, sentinel_cc, 7) != 0 ||
+		   peer.gbox.minor_version != 0x2A || peer.gbox.cpu_api != 0x61 || peer.next_hello != 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd() mutated peer state on rejected malformed packets");
+			failures++;
+		}
+
+		/* Valid minimum MSG_HELLO first packet (hostname_len=0, 0 cards, unpacked=22, non-last) */
+		const uint8_t cc_a[7] = { 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7 };
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x00;
+		memcpy(buf + 12, cc_a, 7);
+		buf[19] = 0x25;
+		buf[20] = 0x40;
+		buf[21] = 0;
+		len = 22;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) != 0 ||
+		   !peer.hostname || peer.hostname[0] != '\0' ||
+		   memcmp(peer.checkcode, cc_a, 7) != 0 ||
+		   peer.gbox.minor_version != 0x25 || peer.gbox.cpu_api != 0x40 ||
+		   peer.next_hello != 1 || peer.total_cards != 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO min first packet) failed");
+			failures++;
+		}
+
+		/* Valid non-first MSG_HELLO packet (packet #1, footer_len==0, 1 card = 9 bytes -> unpacked=21) */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x01;
+		buf[12] = 0x05; buf[13] = 0x00; buf[14] = 0x03; buf[15] = 0x28;
+		buf[16] = 0x01; buf[17] = 0x01; buf[18] = 0x21; buf[19] = 0xAB; buf[20] = 0xCD;
+		len = 21;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) != 0 ||
+		   peer.next_hello != 2 || peer.total_cards != 1 || gbox_count_peer_cards(peer.gbox.id) != 1)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO non-first packet with 1 card) failed (next=%u, total=%u)",
+				peer.next_hello, peer.total_cards);
+			failures++;
+		}
+
+		/* Truncated non-first MSG_HELLO packet (1 byte short: unpacked=20) must be rejected */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x02;
+		buf[12] = 0x05; buf[13] = 0x00; buf[14] = 0x03; buf[15] = 0x28;
+		buf[16] = 0x01; buf[17] = 0x01; buf[18] = 0x21; buf[19] = 0xAB; /* missing last byte */
+		len = 20;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) >= 0 || peer.next_hello != 2)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO truncated non-first packet) was not rejected");
+			failures++;
+		}
+
+		/* Single lone garbage byte in non-first packet (unpacked=13) must be rejected */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x02;
+		buf[12] = 0xFF;
+		len = 13;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) >= 0 || peer.next_hello != 2)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO 1-byte garbage non-first packet) was not rejected");
+			failures++;
+		}
+
+		/* Legacy non-first packet with 1 trailing byte after a valid card block (unpacked=22) is safely tolerated */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x02;
+		buf[12] = 0x18; buf[13] = 0x30; buf[14] = 0x00; buf[15] = 0x00;
+		buf[16] = 0x01; buf[17] = 0x02; buf[18] = 0x21; buf[19] = 0xBB; buf[20] = 0xCC;
+		buf[21] = 0x00; /* legacy 1-byte trailer */
+		len = 22;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) != 0 ||
+		   peer.next_hello != 3 || peer.total_cards != 2 || gbox_count_peer_cards(peer.gbox.id) != 2)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO non-first packet with 1-byte trailer) failed");
+			failures++;
+		}
+
+		/* Empty non-first MSG_HELLO packet (unpacked=12, 0 cards) must succeed */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x03;
+		len = 12;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) != 0 || peer.next_hello != 4)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO empty non-first packet) failed");
+			failures++;
+		}
+
+		/* Out-of-sync sequence resets next_hello to 0 */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x07; /* expected 4 */
+		len = 12;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) != 0 || peer.next_hello != 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd(out-of-sync) did not reset next_hello");
+			failures++;
+		}
+
+		/* Regression: growing peer->hostname from 0 bytes to 64 bytes must not OOB-read old peer->hostname,
+		 * and gbox_delete_cards() frees prior cards cleanly without leaks. */
+		char long_host[65];
+		memset(long_host, 'h', 64);
+		long_host[64] = '\0';
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x00;
+		memcpy(buf + 12, cc_a, 7);
+		buf[19] = 0x2B;
+		buf[20] = 0x61;
+		memcpy(buf + 21, long_host, 64);
+		buf[21 + 64] = 64;
+		len = 22 + 64;
+		gbox_compress(buf, len, &len);
+		if(gbox_cmd_hello_rcvd(&cli, buf, len) != 0 ||
+		   !peer.hostname || strcmp((char *)peer.hostname, long_host) != 0 ||
+		   gbox_count_peer_cards(peer.gbox.id) != 0)
+		{
+			test_failf("gbox_cmd_hello_rcvd() hostname growth / card cleanup check failed");
+			failures++;
+		}
+
+		/* MSG_HELLO1 with independent sequence byte (data[11]), arbitrary checkcode, and arbitrary CAID */
+		peer.next_hello = 0;
+		const uint8_t cc_h1[7] = { 0xFF, 0x23, 0x35, 0x47, 0x59, 0x6B, 0x7D }; /* non-zero low nibble & high bit */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO1, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x00; /* seq=0, independent of checkcode[0]==0xFF */
+		memcpy(buf + 12, cc_h1, 7);
+		buf[19] = 0x21;
+		buf[20] = 0x30;
+		buf[21] = 'h';
+		buf[22] = '1';
+		buf[23] = 2;
+		if(gbox_cmd_hello_rcvd(&cli, buf, 24) != 0 ||
+		   !peer.hostname || strcmp((char *)peer.hostname, "h1") != 0 ||
+		   memcmp(peer.checkcode, cc_h1, 7) != 0 ||
+		   peer.gbox.minor_version != 0x21 || peer.gbox.cpu_api != 0x30 || peer.next_hello != 1)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO1 valid first packet) failed");
+			failures++;
+		}
+
+		/* MSG_HELLO1 non-first packet (header_len=12, seq=1 independent of CAID 0x0500 -> len=21) */
+		memset(buf, 0, sizeof(buf));
+		gbox_message_header(buf, MSG_HELLO1, 0x11223344, 0x55667788);
+		buf[10] = 0x00;
+		buf[11] = 0x01; /* seq=1, independent of CAID byte 0x05 */
+		buf[12] = 0x05; buf[13] = 0x00; buf[14] = 0x03; buf[15] = 0x28;
+		buf[16] = 0x01; buf[17] = 0x01; buf[18] = 0x21; buf[19] = 0xDE; buf[20] = 0xAD;
+		if(gbox_cmd_hello_rcvd(&cli, buf, 21) != 0 ||
+		   peer.next_hello != 2 || peer.total_cards != 1 || gbox_count_peer_cards(peer.gbox.id) != 1)
+		{
+			test_failf("gbox_cmd_hello_rcvd(MSG_HELLO1 valid non-first packet) failed");
+			failures++;
+		}
+
+		/* 3. Final-packet (0x80) classification: HelloR, short non-first last packet (<19), HelloL rev<3.0, Good-Night */
+		char tmpdir_tpl[] = "/tmp/oscam_gbox_test_XXXXXX";
+		char *tmpdir = mkdtemp(tmpdir_tpl);
+		if(!tmpdir)
+		{
+			test_failf("mkdtemp() failed for gbox final-packet tests");
+			failures++;
+		}
+		else
+		{
+			char *saved_tmp_dir = cfg.gbox_tmp_dir;
+			struct s_client *saved_first_client = first_client;
+			cs_lock_create(__func__, &clientlist_lock, "clientlist_lock", 5000);
+			first_client = NULL;
+			cfg.gbox_tmp_dir = tmpdir;
+
+			/* 3a. Non-first last packet with data[10]==0x01 and payload_len==12 (<19) must NOT be misclassified
+			 * as Good-Night or OOB-read data[12..18]. Use uncompressed MSG_HELLO1 so 0xFF poison bytes at
+			 * offset 12..18 remain intact (unlike LZO empty stream markers). */
+			memset(buf, 0xFF, sizeof(buf));
+			gbox_message_header(buf, MSG_HELLO1, 0x11223344, 0x55667788);
+			buf[10] = 0x01;
+			buf[11] = 0x82; /* seq=2 (matches peer.next_hello==2), last=1 */
+			if(gbox_cmd_hello_rcvd(&cli, buf, 12) != 0 ||
+			   peer.online != GBOX_PEER_ONLINE || peer.dest_confirmed != 1 ||
+			   peer.next_hello != 0 || peer.filtered_cards != 1 || rdr.card_status != CARD_INSERTED)
+			{
+				test_failf("gbox_cmd_hello_rcvd(short non-first last packet <19) misclassified (online=%d, next=%u)",
+					peer.online, peer.next_hello);
+				failures++;
+			}
+
+			/* 3b. End-to-end Good-Night: build -> compress -> gbox_cmd_hello_rcvd() takes peer offline */
+			len = gbox_build_goodnight_packet(buf, GBOX_GOODNIGHT_BUF_SIZE, 0x11223344, 0x55667788, "peer.gn");
+			if(len < 0)
+			{
+				test_failf("gbox_build_goodnight_packet() failed for receive test");
+				failures++;
+			}
+			else
+			{
+				gbox_compress(buf, len, &len);
+				if(gbox_cmd_hello_rcvd(&cli, buf, len) != 0 ||
+				   peer.online != GBOX_PEER_OFFLINE || peer.dest_confirmed != 0 ||
+				   peer.next_hello != 0 || gbox_count_peer_cards(peer.gbox.id) != 0 ||
+				   rdr.card_status != CARD_NEED_INIT)
+				{
+					test_failf("gbox_cmd_hello_rcvd(Good-Night) did not transition peer offline (online=%d, cards=%u)",
+						peer.online, (unsigned)gbox_count_peer_cards(peer.gbox.id));
+					failures++;
+				}
+			}
+
+			/* 3c. Legacy HelloL rev < 3.0 (data[10]==0, data[11]==0x80, 7x 0x00 checkcode) brings peer online */
+			memset(buf, 0, sizeof(buf));
+			gbox_message_header(buf, MSG_HELLO, 0x11223344, 0x55667788);
+			buf[10] = 0x00;
+			buf[11] = 0x80;
+			/* buf[12..18] == 0x00 * 7 */
+			buf[19] = 0x22;
+			buf[20] = 0x40;
+			memcpy(buf + 21, "hl", 2);
+			buf[23] = 2;
+			len = 24;
+			gbox_compress(buf, len, &len);
+			if(gbox_cmd_hello_rcvd(&cli, buf, len) != 0 ||
+			   peer.online != GBOX_PEER_ONLINE || peer.next_hello != 0 ||
+			   rdr.card_status != NO_CARD)
+			{
+				test_failf("gbox_cmd_hello_rcvd(legacy HelloL rev<3.0) failed (online=%d, status=%d)",
+					peer.online, rdr.card_status);
+				failures++;
+			}
+
+			cfg.gbox_tmp_dir = saved_tmp_dir;
+			first_client = saved_first_client;
+			cs_lock_destroy(__func__, &clientlist_lock);
+
+			char fpath[256];
+			snprintf(fpath, sizeof(fpath), "%s/%s", tmpdir, FILE_GBOX_PEER_ONL);
+			unlink(fpath);
+			snprintf(fpath, sizeof(fpath), "%s/%s", tmpdir, FILE_SHARED_CARDS_INFO);
+			unlink(fpath);
+			rmdir(tmpdir);
+		}
+
+		NULLFREE(peer.hostname);
+	}
+
+	gbox_free_cardlist();
+	return failures;
+}
+
+static int run_gbox_packet_sizing_tests(void)
+{
+	int failures = 0;
+
+	uint8_t saved_vers = cfg.gbox_my_vers;
+	uint8_t saved_cpu = cfg.gbox_my_cpu_api;
+	cfg.gbox_my_vers = 0x25;
+	cfg.gbox_my_cpu_api = 0x61;
+
+	/* Prepare 127-byte, 128-byte non-repeating incompressible, and 200-byte hostnames */
+	char host127[128];
+	char host128[129];
+	char host200[201];
+	uint32_t rng = 0x13579BDFu;
+	size_t i;
+	for(i = 0; i < 127; i++)
+		{ host127[i] = (char)('a' + (i % 26)); }
+	host127[127] = '\0';
+	for(i = 0; i < 128; i++)
+	{
+		rng = rng * 1664525u + 1013904223u;
+		host128[i] = (char)(0x21 + ((rng >> 16) % 90u));
+	}
+	host128[128] = '\0';
+	for(i = 0; i < 200; i++)
+		{ host200[i] = (char)('A' + (i % 26)); }
+	host200[200] = '\0';
+
+	/* 1. gbox_build_here_packet(): bounds, max device length, clamping, NULL hostname */
+	{
+		uint8_t buf[GBOX_HERE_BUF_SIZE + 16];
+
+		if(gbox_build_here_packet(NULL, sizeof(buf), 0x11223344, 0x55667788, "a") >= 0 ||
+		   gbox_build_here_packet(buf, 11, 0x11223344, 0x55667788, "a") >= 0)
+		{
+			test_failf("gbox_build_here_packet() accepted NULL or undersized buffer");
+			failures++;
+		}
+
+		int32_t len = gbox_build_here_packet(buf, GBOX_HERE_BUF_SIZE, 0x11223344, 0x55667788, NULL);
+		if(len != 12 || b2i(2, buf) != MSG_HERE || buf[0xA] != 0x25 || buf[0xB] != 0x61)
+		{
+			test_failf("gbox_build_here_packet(NULL hostname) mismatch (len=%d)", len);
+			failures++;
+		}
+
+		/* Max reader->device length (127 bytes) fits cleanly inside GBOX_HERE_BUF_SIZE */
+		memset(buf, 0xAA, sizeof(buf));
+		len = gbox_build_here_packet(buf, GBOX_HERE_BUF_SIZE, 0x11223344, 0x55667788, host127);
+		if(len != 12 + 127 || memcmp(buf + 12, host127, 127) != 0 || buf[GBOX_HERE_BUF_SIZE] != 0xAA)
+		{
+			test_failf("gbox_build_here_packet(127-byte device) failed (len=%d)", len);
+			failures++;
+		}
+
+		/* Overlong hostname (200 bytes) clamps to GBOX_MAX_HOSTNAME_LEN (128) without overflowing */
+		memset(buf, 0xBB, sizeof(buf));
+		len = gbox_build_here_packet(buf, sizeof(buf), 0x11223344, 0x55667788, host200);
+		if(len != 12 + GBOX_MAX_HOSTNAME_LEN ||
+		   memcmp(buf + 12, host200, GBOX_MAX_HOSTNAME_LEN) != 0 ||
+		   buf[12 + GBOX_MAX_HOSTNAME_LEN] != 0xBB)
+		{
+			test_failf("gbox_build_here_packet(200-byte hostname) clamp failed (len=%d)", len);
+			failures++;
+		}
+
+		/* Tighter caller buffer clamps to outbuf_sz - 12 without writing past outbuf_sz */
+		memset(buf, 0xCC, sizeof(buf));
+		len = gbox_build_here_packet(buf, 20, 0x11223344, 0x55667788, host127);
+		if(len != 20 || memcmp(buf + 12, host127, 8) != 0 || buf[20] != 0xCC)
+		{
+			test_failf("gbox_build_here_packet(outbuf_sz=20) clamp failed (len=%d)", len);
+			failures++;
+		}
+	}
+
+	/* 2. gbox_build_goodnight_packet(): bounds, 128-byte hostname + LZO round-trip, clamping */
+	{
+		uint8_t buf[GBOX_GOODNIGHT_BUF_SIZE + 16];
+		uint8_t orig[GBOX_GOODNIGHT_BUF_SIZE];
+
+		if(gbox_build_goodnight_packet(NULL, sizeof(buf), 0x11223344, 0x55667788, "a") >= 0 ||
+		   gbox_build_goodnight_packet(buf, 21, 0x11223344, 0x55667788, "a") >= 0)
+		{
+			test_failf("gbox_build_goodnight_packet() accepted NULL or undersized buffer");
+			failures++;
+		}
+
+		int32_t len = gbox_build_goodnight_packet(buf, GBOX_GOODNIGHT_BUF_SIZE, 0x11223344, 0x55667788, NULL);
+		if(len != 22 || b2i(2, buf) != MSG_HELLO || buf[10] != 0x01 || buf[11] != 0x80 ||
+		   buf[19] != 0x25 || buf[20] != 0x61 || buf[21] != 0)
+		{
+			test_failf("gbox_build_goodnight_packet(NULL hostname) mismatch (len=%d)", len);
+			failures++;
+		}
+
+		/* Max 128-byte non-repeating hostname expands under LZO and must still fit GBOX_GOODNIGHT_BUF_SIZE */
+		memset(buf, 0xDD, sizeof(buf));
+		len = gbox_build_goodnight_packet(buf, GBOX_GOODNIGHT_BUF_SIZE, 0x11223344, 0x55667788, host128);
+		if(len != 22 + GBOX_MAX_HOSTNAME_LEN ||
+		   memcmp(buf + 21, host128, GBOX_MAX_HOSTNAME_LEN) != 0 ||
+		   buf[21 + GBOX_MAX_HOSTNAME_LEN] != GBOX_MAX_HOSTNAME_LEN)
+		{
+			test_failf("gbox_build_goodnight_packet(128-byte hostname) layout mismatch (len=%d)", len);
+			failures++;
+		}
+		else
+		{
+			memcpy(orig, buf, (size_t)len);
+			int32_t packed_len = len;
+			gbox_compress(buf, len, &packed_len);
+			if(packed_len < len || packed_len > GBOX_GOODNIGHT_BUF_SIZE ||
+			   buf[GBOX_GOODNIGHT_BUF_SIZE] != 0xDD)
+			{
+				test_failf("gbox_compress(goodnight, 128-byte incompressible host) unexpected size (unpacked=%d, packed=%d)",
+					len, packed_len);
+				failures++;
+			}
+			else
+			{
+				int32_t unpacked_len = packed_len;
+				if(gbox_decompress(buf, &unpacked_len, GBOX_GOODNIGHT_BUF_SIZE) != 0 ||
+				   unpacked_len != len || memcmp(buf, orig, (size_t)len) != 0)
+				{
+					test_failf("goodnight 128-byte hostname compress/decompress round-trip failed");
+					failures++;
+				}
+			}
+		}
+
+		/* Overlong hostname (200 bytes) clamps to GBOX_MAX_HOSTNAME_LEN (128) */
+		memset(buf, 0xEE, sizeof(buf));
+		len = gbox_build_goodnight_packet(buf, GBOX_GOODNIGHT_BUF_SIZE, 0x11223344, 0x55667788, host200);
+		if(len != 22 + GBOX_MAX_HOSTNAME_LEN ||
+		   memcmp(buf + 21, host200, GBOX_MAX_HOSTNAME_LEN) != 0 ||
+		   buf[21 + GBOX_MAX_HOSTNAME_LEN] != GBOX_MAX_HOSTNAME_LEN ||
+		   buf[22 + GBOX_MAX_HOSTNAME_LEN] != 0xEE)
+		{
+			test_failf("gbox_build_goodnight_packet(200-byte hostname) clamp failed (len=%d)", len);
+			failures++;
+		}
+
+		/* Tighter caller buffer clamps to outbuf_sz - 22 without writing past outbuf_sz */
+		memset(buf, 0xAA, sizeof(buf));
+		len = gbox_build_goodnight_packet(buf, 30, 0x11223344, 0x55667788, host128);
+		if(len != 30 || memcmp(buf + 21, host128, 8) != 0 || buf[29] != 8 || buf[30] != 0xAA)
+		{
+			test_failf("gbox_build_goodnight_packet(outbuf_sz=30) clamp failed (len=%d)", len);
+			failures++;
+		}
+	}
+
+	cfg.gbox_my_vers = saved_vers;
+	cfg.gbox_my_cpu_api = saved_cpu;
+
 	return failures;
 }
 #endif
@@ -4952,6 +6092,8 @@ int run_all_tests(void)
 #ifdef MODULE_GBOX
 	failures += run_suite("gbox: config parsing & bounds", run_gbox_config_tests);
 	failures += run_suite("gbox: decompression bounds",    run_gbox_decompress_tests);
+	failures += run_suite("gbox: hello & card bounds",     run_gbox_hello_bounds_tests);
+	failures += run_suite("gbox: packet buffer sizing",    run_gbox_packet_sizing_tests);
 	failures += run_suite("gbox: IPv6/dual-stack policy",  run_gbox_network_policy_tests);
 #endif
 	failures += run_suite("net: cs_sockaddr round-trips",  run_net_sockaddr_tests);
