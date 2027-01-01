@@ -4677,6 +4677,24 @@ int32_t dvbapi_parse_capmt(const uint8_t *buffer, uint32_t length, int32_t connf
 					continue;
 				}
 			}
+			else if(config_enabled(WITH_COOLAPI) || config_enabled(WITH_COOLAPI2))
+			{
+				// A recording or stream of the program started or stopped: start over with the new demuxes.
+				if(demux[i].demux_index != parameters.demux_index || demux[i].ca_mask != parameters.ca_mask)
+				{
+					if(demux[i].socket_fd == connfd)
+					{
+						demux[i].stop_descrambling = true;
+					}
+
+					// UPDATE is refused for an unknown program.
+					if(ca_pmt_list_management == CA_PMT_LIST_UPDATE)
+					{
+						ca_pmt_list_management = CA_PMT_LIST_ADD;
+					}
+					continue;
+				}
+			}
 
 			// A program update is normally signaled by either a list management:
 			// 1. UPDATE for an existing program
@@ -6765,7 +6783,16 @@ static void *dvbapi_main_local(void *cli)
 		{
 			fcntl(dir_fd, F_SETSIG, SIGRTMIN + 1);
 			fcntl(dir_fd, F_NOTIFY, DN_MODIFY | DN_CREATE | DN_DELETE | DN_MULTISHOT);
+
+			// Block SIGRTMIN+1 around the direct call so an F_NOTIFY event
+			// delivered between F_NOTIFY and the end of event_handler cannot
+			// re-enter the non-recursive event_handler_lock on this thread.
+			sigset_t block_set, old_set;
+			sigemptyset(&block_set);
+			sigaddset(&block_set, SIGRTMIN + 1);
+			pthread_sigmask(SIG_BLOCK, &block_set, &old_set);
 			event_handler(SIGRTMIN + 1);
+			pthread_sigmask(SIG_SETMASK, &old_set, NULL);
 		}
 	}
 	else
