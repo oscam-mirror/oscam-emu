@@ -32,6 +32,11 @@ struct sr_data
 	unsigned char I;
 };
 
+static inline bool sci_reader_stopping(const struct s_reader *reader)
+{
+	return !reader || !reader->enable || (reader->client && reader->client->kill);
+}
+
 static int32_t Sci_GetStatus(struct s_reader *reader, int32_t *status)
 {
 	call (ioctl(reader->handle, IOCTL_GET_IS_CARD_PRESENT, status)<0);
@@ -319,7 +324,15 @@ static int32_t Sci_Reset(struct s_reader *reader, ATR *atr)
 	}
 	while(ret == ERROR && tries < max_tries)
 	{
+		if(sci_reader_stopping(reader))
+		{
+			return ERROR;
+		}
 		cs_sleepms(50);
+		if(sci_reader_stopping(reader))
+		{
+			return ERROR;
+		}
 //		rdr_log(reader, "Set reader parameters!");
 		rdr_log_dbg(reader, D_IFD, "Sent reader setting at cardinit T=%d fs=%d ETU=%d WWT=%d CWT=%d BWT=%d EGT=%d clock=%d check=%d P=%d I=%d U=%d",
 			   (int)params.T, params.fs, (int)params.ETU, (int)params.WWT,
@@ -328,6 +341,10 @@ static int32_t Sci_Reset(struct s_reader *reader, ATR *atr)
 			   (int)params.P, (int)params.I, (int)params.U);
 		ioctl(reader->handle, IOCTL_SET_PARAMETERS, &params);
 		cs_sleepms(150); // give the reader some time to process the params
+		if(sci_reader_stopping(reader))
+		{
+			return ERROR;
+		}
 
 //		rdr_log(reader, "Reset internal cardreader!");
 		if(ioctl(reader->handle, IOCTL_SET_RESET, 1) < 0)
@@ -335,16 +352,19 @@ static int32_t Sci_Reset(struct s_reader *reader, ATR *atr)
 			ret = ERROR;
 			rdr_log(reader, "Error:%s ioctl(IOCTL_SET_RESET) failed.(%d:%s)", __FUNCTION__, errno, strerror(errno) );
 			Sci_Deactivate(reader);
-			Sci_Activate(reader);
+			tries++;
+			if(tries >= max_tries || sci_reader_stopping(reader) || Sci_Activate(reader) != OK)
+			{
+				break;
+			}
 			cs_sleepms(50);
-        }
+		}
 		else
 		{
 			ret = Sci_Read_ATR(reader, atr);
 			if(ret == ERROR)
 			{
 				Sci_Deactivate(reader);
-				Sci_Activate(reader);
 				tries++; // increase fs
 				if (reader->cardmhz > 2000 && reader->cardmhz != 8300)
 				{
@@ -361,6 +381,10 @@ static int32_t Sci_Reset(struct s_reader *reader, ATR *atr)
 					params.fs = (2 + tries); // if 1 Mhz init failed retry with 3.0 Mhz up to 7.0 Mhz
 					rdr_log(reader, "Read ATR fail, attempt %d/5  fs = %d", tries, params.fs);
 				}
+				if(tries >= max_tries || sci_reader_stopping(reader) || Sci_Activate(reader) != OK)
+				{
+					break;
+				}
 			}
 			else // ATR fetched successfully!
 			{
@@ -368,6 +392,12 @@ static int32_t Sci_Reset(struct s_reader *reader, ATR *atr)
 				{
 					ret = ERROR;
 					rdr_log(reader, "Error:%s ioctl(IOCTL_SET_ATR_READY) failed.(%d:%s)", __FUNCTION__, errno, strerror(errno) );
+					Sci_Deactivate(reader);
+					tries++;
+					if(tries >= max_tries || sci_reader_stopping(reader) || Sci_Activate(reader) != OK)
+					{
+						break;
+					}
 				}
 			}
 		}
@@ -436,8 +466,20 @@ static int32_t Sci_FastReset(struct s_reader *reader, ATR *atr)
 		atr_len = reader->card_atr_length + 2; // data buffer has atr length + 2 bytes
 	}
 
-	Sci_Activate(reader);
+	if(sci_reader_stopping(reader))
+	{
+		return ERROR;
+	}
+	if(Sci_Activate(reader) != OK)
+	{
+		return ERROR;
+	}
 	cs_sleepms(50);
+	if(sci_reader_stopping(reader))
+	{
+		Sci_Deactivate(reader);
+		return ERROR;
+	}
 	if(ioctl(reader->handle, IOCTL_SET_RESET, 1) < 0)
 	{
 		rdr_log(reader, "Error:%s ioctl(IOCTL_SET_RESET) failed.(%d:%s)", __FUNCTION__, errno, strerror(errno) );
@@ -505,6 +547,10 @@ static int32_t Sci_Init(struct s_reader *reader)
 
 static int32_t sci_activate(struct s_reader *reader, ATR *atr)
 {
+	if(sci_reader_stopping(reader))
+	{
+		return ERROR;
+	}
 	if(!reader->ins7e11_fast_reset)
 	{
 		call(Sci_Activate(reader));

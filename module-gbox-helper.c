@@ -262,22 +262,31 @@ void gbox_compress(uint8_t *buf, int32_t unpacked_len, int32_t *packed_len)
 	*packed_len = pl;
 }
 
-void gbox_decompress(uint8_t *buf, int32_t *unpacked_len)
+int8_t gbox_decompress(uint8_t *buf, int32_t *unpacked_len, int32_t max_len)
 {
+	if(!buf || !unpacked_len || *unpacked_len < 12 || max_len < 12 || *unpacked_len > max_len)
+		{ return -1; }
+
+	int32_t packed_payload_len = *unpacked_len - 12;
+	int32_t max_payload_len = max_len - 12;
+
 	uint8_t *tmp;
-	if(!cs_malloc(&tmp, 0x40000))
-		{ return; }
+	if(!cs_malloc(&tmp, (size_t)max_payload_len + 1))
+		{ return -1; }
 
-	int err;
-	int len = *unpacked_len - 12;
-	*unpacked_len = 0x40000;
-	lzo_init();
+	lzo_uint out_len = (lzo_uint)max_payload_len;
+	int err = lzo1x_decompress_safe(buf + 12, (lzo_uint)packed_payload_len, tmp, &out_len, NULL);
+	if(err != LZO_E_OK || out_len > (lzo_uint)max_payload_len)
+	{
+		cs_log_dbg(D_READER, "gbox: decompression failed! errno=%d (out_len=%lu, max=%d)",
+			err, (unsigned long)out_len, max_payload_len);
+		NULLFREE(tmp);
+		return -1;
+	}
 
-	if((err = lzo1x_decompress_safe(buf + 12, len, tmp, (lzo_uint *)unpacked_len, NULL)) != LZO_E_OK)
-		{ cs_log_dbg(D_READER, "gbox: decompression failed! errno=%d", err); }
-
-	memcpy(buf + 12, tmp, *unpacked_len);
-	*unpacked_len += 12;
+	memcpy(buf + 12, tmp, out_len);
+	*unpacked_len = (int32_t)out_len + 12;
 	NULLFREE(tmp);
+	return 0;
 }
 #endif

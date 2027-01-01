@@ -112,9 +112,36 @@ static int32_t reader_card_inserted(struct s_reader *reader)
 	return (card);
 }
 
+static inline bool reader_is_stopping(const struct s_reader *reader)
+{
+	return !reader || !reader->enable || (reader->client && reader->client->kill);
+}
+
+static void reader_handle_card_ejected(struct s_reader *reader)
+{
+	struct s_client *cl = reader->client;
+	if(reader->card_status == CARD_INSERTED || reader->card_status == CARD_NEED_INIT)
+	{
+		rdr_log(reader, "card ejected");
+		reader_nullcard(reader);
+
+		if(cl)
+		{
+			cl->lastemm = 0;
+			cl->lastecm = 0;
+		}
+		led_status_card_ejected();
+#ifdef MODULE_GBOX
+		reader->card_status = NO_CARD;
+		gbx_local_card_stat(LOCALCARDEJECTED, reader->caid);
+#endif
+	}
+	reader->card_status = NO_CARD;
+}
+
 static int32_t reader_activate_card(struct s_reader *reader, ATR *atr, uint16_t deprecated)
 {
-	int32_t i, ret;
+	int32_t i, ret = 1;
 
 	if(reader->card_status != CARD_NEED_INIT)
 		{ return 0; }
@@ -122,17 +149,44 @@ static int32_t reader_activate_card(struct s_reader *reader, ATR *atr, uint16_t 
 	/* Activate card */
 	for(i = 0; i < 3; i++)
 	{
+		if(reader_is_stopping(reader))
+			{ return 0; }
+		if(!reader_card_inserted(reader))
+		{
+			reader_handle_card_ejected(reader);
+			return 0;
+		}
 		ret = ICC_Async_Activate(reader, atr, deprecated);
 		if(!ret)
 			{ break; }
 		rdr_log(reader, "Error activating card.");
 		led_status_card_activation_error();
-		cs_sleepms(500);
+		if(reader_is_stopping(reader))
+			{ return 0; }
+		if(!reader_card_inserted(reader))
+		{
+			reader_handle_card_ejected(reader);
+			return 0;
+		}
+		if(i < 2)
+			{ cs_sleepms(500); }
 	}
 	if(ret) { return (0); }
+	if(reader_is_stopping(reader)) { return 0; }
+	if(!reader_card_inserted(reader))
+	{
+		reader_handle_card_ejected(reader);
+		return 0;
+	}
 
 	//rdr_log("ATR: %s", cs_hexdump(1, atr, atr_size, tmp, sizeof(tmp))); // FIXME
 	cs_sleepms(1000);
+	if(reader_is_stopping(reader)) { return 0; }
+	if(!reader_card_inserted(reader))
+	{
+		reader_handle_card_ejected(reader);
+		return 0;
+	}
 	return (1);
 }
 
@@ -178,6 +232,10 @@ static int32_t reader_get_cardsystem(struct s_reader *reader, ATR *atr)
 
 	for(i = 0; cardsystems[i]; i++)
 	{
+		if(reader_is_stopping(reader))
+		{
+			return 0;
+		}
 		NULLFREE(reader->csystem_data);
 		const struct s_cardsystem *csystem = cardsystems[i];
 		if(csystem->card_init(reader, atr))
@@ -208,9 +266,13 @@ static int32_t reader_get_cardsystem(struct s_reader *reader, ATR *atr)
 
 void cardreader_do_reset(struct s_reader *reader)
 {
-	reader_nullcard(reader);
-	ATR atr;
 	int32_t ret = 0;
+
+	reader_nullcard(reader);
+	if(reader_is_stopping(reader))
+		{ goto abort; }
+
+	ATR atr;
 	int16_t i = 0;
 	int16_t j = 0;
 
@@ -218,10 +280,19 @@ void cardreader_do_reset(struct s_reader *reader)
 
 	for (i= 0; i < j; i++)
 	{
+		if(reader_is_stopping(reader))
+			{ goto abort; }
+
 		ret = ICC_Async_Reset(reader, &atr, reader_activate_card, reader_get_cardsystem);
 
 		if(ret == -1)
-			{ return; }
+		{
+			if(reader->card_status == CARD_NEED_INIT && reader_is_stopping(reader))
+				{ reader->card_status = UNKNOWN; }
+			return;
+		}
+		if(reader_is_stopping(reader) || reader->card_status == NO_CARD)
+			{ goto abort; }
 
 		if(ret == 0)
 		{
@@ -234,24 +305,57 @@ void cardreader_do_reset(struct s_reader *reader)
 
 			for(deprecated = reader->deprecated; deprecated < y; deprecated++)
 			{
+				if(reader_is_stopping(reader))
+					{ goto abort; }
 				if(!reader_activate_card(reader, &atr, deprecated)) { break; }
+				if(reader_is_stopping(reader))
+					{ goto abort; }
 
 				ret = reader_get_cardsystem(reader, &atr);
 				if(ret)
 					{ break; }
+				if(reader_is_stopping(reader))
+					{ goto abort; }
+				if(!reader_card_inserted(reader))
+				{
+					reader_handle_card_ejected(reader);
+					goto abort;
+				}
 
 				if(!deprecated)
 					{ rdr_log(reader, "Normal mode failed, reverting to Deprecated Mode"); }
 			}
+			if(reader_is_stopping(reader) || reader->card_status == NO_CARD)
+				{ goto abort; }
 			//try reset reader before each command
 			if (!ret)
 			{
+				if(!reader_card_inserted(reader))
+				{
+					reader_handle_card_ejected(reader);
+					goto abort;
+				}
 				rdr_log(reader, "Try reset reader before each command");
 				reader->resetalways = 1;
-				if(!reader_activate_card(reader, &atr, reader->deprecated)) { break; }
+				if(!reader_activate_card(reader, &atr, reader->deprecated))
+				{
+					if(reader_is_stopping(reader) || reader->card_status == NO_CARD)
+						{ goto abort; }
+					break;
+				}
+				if(reader_is_stopping(reader))
+					{ goto abort; }
 				ret = reader_get_cardsystem(reader, &atr);
+				if(!ret && !reader_is_stopping(reader) && !reader_card_inserted(reader))
+				{
+					reader_handle_card_ejected(reader);
+					goto abort;
+				}
 			}
 		}
+
+		if(reader_is_stopping(reader) || reader->card_status == NO_CARD)
+			{ goto abort; }
 
 		if (ret)
 		{
@@ -263,6 +367,9 @@ void cardreader_do_reset(struct s_reader *reader)
 			rdr_log(reader, "THIS WAS A FAILED START ATTEMPT No %u out of max allotted of %u", (i + 1), j);
 		}
 	}
+
+	if(reader_is_stopping(reader) || reader->card_status == NO_CARD)
+		{ goto abort; }
 
 	if(!ret)
 	{
@@ -282,6 +389,13 @@ void cardreader_do_reset(struct s_reader *reader)
 #endif
 	}
 
+	return;
+
+abort:
+	if(ret > 0)
+		{ reader_nullcard(reader); }
+	if(reader->card_status == CARD_NEED_INIT)
+		{ reader->card_status = UNKNOWN; }
 	return;
 }
 
@@ -311,23 +425,7 @@ int32_t cardreader_do_checkhealth(struct s_reader *reader)
 	else
 	{
 		rdr_log_dbg(reader, D_READER, "%s: !reader_card_inserted", __func__);
-		if(reader->card_status == CARD_INSERTED || reader->card_status == CARD_NEED_INIT)
-		{
-			rdr_log(reader, "card ejected");
-			reader_nullcard(reader);
-
-			if(cl)
-			{
-				cl->lastemm = 0;
-				cl->lastecm = 0;
-			}
-			led_status_card_ejected();
-#ifdef MODULE_GBOX
-			reader->card_status = NO_CARD;
-			gbx_local_card_stat(LOCALCARDEJECTED, reader->caid);
-#endif
-		}
-		reader->card_status = NO_CARD;
+		reader_handle_card_ejected(reader);
 	}
 	rdr_log_dbg(reader, D_READER, "%s: reader->card_status = %d, ret = %d", __func__,
 				reader->card_status, reader->card_status == CARD_INSERTED);

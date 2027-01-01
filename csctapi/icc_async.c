@@ -231,7 +231,7 @@ int32_t ICC_Async_Init_Locks(void)
 int32_t ICC_Async_GetStatus(struct s_reader *reader, int32_t *card)
 {
 	const struct s_cardreader *crdr_ops = reader->crdr;
-	if (!crdr_ops)
+	if (!crdr_ops || !crdr_ops->get_status)
 	{
 		return ERROR;
 	}

@@ -9,8 +9,6 @@
 #include "oscam-work.h"
 #include "oscam-chk.h"
 
-int8_t ins7e11_state = 0;
-
 struct nagra_data
 {
 	IDEA_KEY_SCHEDULE ksSession;
@@ -847,34 +845,41 @@ static int32_t nagra2_card_init(struct s_reader *reader, ATR *newatr)
 		{
 			if(cta_res[0] == 0x61 && cta_res[1] == 0x10)
 			{
-				reader->seca_nagra_card = 1;
-				if ((reader->typ == R_SMART || reader->typ == R_INTERNAL || is_smargo_reader(reader)) && !reader->ins7e11_fast_reset)
-				{
-					ins7e11_state = 1;
-					reader->ins7e11_fast_reset = 1;
-				}
-
-				reader->card_atr_length = 23;
 				const struct s_cardreader *crdr_ops = reader->crdr;
-
-				if (!crdr_ops)
+				if (!crdr_ops || !crdr_ops->activate)
 				{
 					return ERROR;
 				}
 
-				call(crdr_ops->activate(reader, newatr)); // read nagra atr
-				get_atr2;
-				memcpy(reader->rom, atr2 + 8, 15); // get historical bytes containing romrev from nagra atr
-				rdr_log(reader,"Nagra layer found");
-				rdr_log(reader,"Rom revision: %.15s", reader->rom);
-				reader->card_atr_length = 14;
-				reader->seca_nagra_card = 2;
-				call(crdr_ops->activate(reader, newatr)); // read seca atr to switch back
-
-				if ((reader->typ == R_SMART || reader->typ == R_INTERNAL || is_smargo_reader(reader)) && ins7e11_state == 1)
+				bool restore_fast_reset = false;
+				reader->seca_nagra_card = 1;
+				if ((reader->typ == R_SMART || reader->typ == R_INTERNAL || is_smargo_reader(reader)) && !reader->ins7e11_fast_reset)
 				{
-					ins7e11_state = 0;
+					restore_fast_reset = true;
+					reader->ins7e11_fast_reset = 1;
+				}
+
+				reader->card_atr_length = 23;
+				int32_t act_err = crdr_ops->activate(reader, newatr); // read nagra atr
+				if (!act_err)
+				{
+					get_atr2;
+					memcpy(reader->rom, atr2 + 8, 15); // get historical bytes containing romrev from nagra atr
+					rdr_log(reader,"Nagra layer found");
+					rdr_log(reader,"Rom revision: %.15s", reader->rom);
+					reader->card_atr_length = 14;
+					reader->seca_nagra_card = 2;
+					act_err = crdr_ops->activate(reader, newatr); // read seca atr to switch back
+				}
+
+				if (restore_fast_reset)
+				{
 					reader->ins7e11_fast_reset = 0;
+				}
+				if (act_err)
+				{
+					reader->seca_nagra_card = 0;
+					return ERROR;
 				}
 			}
 			else

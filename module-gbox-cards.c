@@ -300,7 +300,8 @@ void gbox_delete_cards(uint8_t delete_type, uint16_t criteria)
 		if (found)
 		{
 			cs_log_dbg(D_READER, "remove card from card_list - peer: %04X %08X dist %d", card->id.peer, card->caprovid, card->dist);
-			ll_remove(gbox_cards, card);
+			ll_iter_remove(&it);
+			gbox_free_card(card);
 		}
 	}
 	cs_writeunlock(__func__, &gbox_cards_lock);
@@ -322,7 +323,8 @@ static uint8_t check_card_properties(uint32_t caprovid, uint16_t id_peer, uint8_
 						{
 							if (distance < card->dist) //better card
 								{
-									ll_remove(gbox_cards, card);
+									ll_iter_remove(&it);
+									gbox_free_card(card);
 									ret = 1; //let card pass
 									break;
 								}
@@ -336,7 +338,8 @@ static uint8_t check_card_properties(uint32_t caprovid, uint16_t id_peer, uint8_
 						{
 							if (distance < card->dist) //better card
 								{
-									ll_remove(gbox_cards, card);
+									ll_iter_remove(&it);
+									gbox_free_card(card);
 									ret = 1; //let card pass
 									break;
 								}
@@ -388,6 +391,10 @@ void gbox_add_card(uint16_t id_peer, uint32_t caprovid, uint8_t slot, uint8_t le
 					cs_writelock(__func__, &gbox_cards_lock);
 					ll_append(gbox_cards, card);
 					cs_writeunlock(__func__, &gbox_cards_lock);
+				}
+			else
+				{
+					NULLFREE(card);
 				}
 	return;
 }
