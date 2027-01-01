@@ -447,9 +447,6 @@ DESCRIPTIONS
        httppiconpath = path
 	  path to picons, default:none
 
-       httphelplang = en|de|fr|<available wiki languages>
-	  set right language for wiki entry point, default:en
-
        httplocale = environment
 	  set the locale environment, default:none
 

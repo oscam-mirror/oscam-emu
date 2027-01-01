@@ -1708,7 +1708,6 @@ static char *send_oscam_config_webif(struct templatevars *vars, struct uriparams
 	if(cfg.http_prepend_embedded_css)
 		{ tpl_addVar(vars, TPLADD, "HTTPPREPENDEMBEDDEDCSS", "checked"); }
 
-	tpl_addVar(vars, TPLADD, "HTTPHELPLANG", xml_encode(vars, cfg.http_help_lang));
 	tpl_addVar(vars, TPLADD, "HTTPLOCALE", xml_encode(vars, cfg.http_locale));
 	tpl_printf(vars, TPLADD, "HTTPEMMUCLEAN", "%d", cfg.http_emmu_clean);
 	tpl_printf(vars, TPLADD, "HTTPEMMSCLEAN", "%d", cfg.http_emms_clean);
@@ -10951,8 +10950,6 @@ static int32_t process_request(FILE * f, IN_ADDR_T in)
 			if (config_enabled(WITH_LB))
 				tpl_addVar(vars, TPLADD, "LBISDEFINED", "1");
 
-			// language code in helplink
-			tpl_addVar(vars, TPLADD, "LANGUAGE", cfg.http_help_lang);
 			tpl_addVar(vars, TPLADD, "RUNTIME", sec2timeformat(vars, (now - first_client->login)));
 			time_t uptime = oscam_get_uptime();
 			if(uptime > 0){
