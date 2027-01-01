@@ -26,6 +26,7 @@
 static struct gbox_data local_gbox;
 static int8_t local_gbox_initialized = 0;
 static pthread_mutex_t local_gbox_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gbox_peer_addr_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t local_gbox_cards_once = PTHREAD_ONCE_INIT;
 static uint8_t initial_hello_requested = 0;
 static uint8_t local_cards_initialized = 0;
@@ -36,22 +37,44 @@ static uint32_t gbox_add_local_cards(void);
 static int32_t gbox_send_ecm(struct s_client *cli, ECM_REQUEST *er);
 void start_gbx_ticker(void);
 
-char *get_gbox_tmp_fname(char *fext)
+static char *gbox_build_tmp_fname(char *buf, size_t buf_sz, const char *fext)
 {
-	static char gbox_tmpfile_buf[128];
-	memset(gbox_tmpfile_buf, 0, sizeof(gbox_tmpfile_buf));
+	memset(buf, 0, buf_sz);
 	const char *slash = "/";
 
 	if(!cfg.gbox_tmp_dir)
 	{
-		snprintf(gbox_tmpfile_buf, sizeof(gbox_tmpfile_buf), "%s%s%s",get_tmp_dir(), slash, fext);
+		snprintf(buf, buf_sz, "%s%s%s", get_tmp_dir(), slash, fext);
 	}
 	else
 	{
-		if(cfg.gbox_tmp_dir[cs_strlen(cfg.gbox_tmp_dir) - 1] == '/') { slash = ""; }
-		snprintf(gbox_tmpfile_buf, sizeof(gbox_tmpfile_buf), "%s%s%s", cfg.gbox_tmp_dir, slash, fext);
+		size_t dir_len = cs_strlen(cfg.gbox_tmp_dir);
+		if(dir_len > 0 && cfg.gbox_tmp_dir[dir_len - 1] == '/') { slash = ""; }
+		snprintf(buf, buf_sz, "%s%s%s", cfg.gbox_tmp_dir, slash, fext);
 	}
-	return gbox_tmpfile_buf;
+	return buf;
+}
+
+char *get_gbox_tmp_fname(char *fext)
+{
+	static char gbox_tmpfile_buf[128];
+	return gbox_build_tmp_fname(gbox_tmpfile_buf, sizeof(gbox_tmpfile_buf), fext);
+}
+
+static IN_ADDR_T gbox_get_peer_ip(struct s_client *cl)
+{
+	IN_ADDR_T ip;
+	if(cl->typ == 'p')
+	{
+		SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+		IP_ASSIGN(ip, cl->ip);
+		SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+	}
+	else
+	{
+		IP_ASSIGN(ip, cl->ip);
+	}
+	return ip;
 }
 
 uint16_t gbox_get_local_gbox_id(void)
@@ -152,8 +175,9 @@ void write_msg_info(struct s_client *cli, uint8_t msg_id, uint8_t txt_id, uint16
 		}
 		else
 		{
+			IN_ADDR_T cli_ip = gbox_get_peer_ip(cli);
 			snprintf(buf, sizeof(buf), "%.24s %d %.24s %.24s %s %d",
-				fname, msg_id, username(cli), cli->reader->device, cs_inet_ntoa(cli->ip), misc);
+				fname, msg_id, username(cli), cli->reader->device, cs_inet_ntoa(cli_ip), misc);
 
 			cs_log_dbg(D_READER, "found driver %s - write msg (id = %d) related to %s %s",
 				fname, msg_id, username(cli),cli->reader->device);
@@ -184,8 +208,8 @@ void handle_attack(struct s_client *cli, uint8_t txt_id, uint16_t rcvd_id)
 
 void gbox_write_peer_onl(void)
 {
-	char *fext = FILE_GBOX_PEER_ONL;
-	char *fname = get_gbox_tmp_fname(fext);
+	char fname[128];
+	gbox_build_tmp_fname(fname, sizeof(fname), FILE_GBOX_PEER_ONL);
 	FILE *fhandle = fopen(fname, "w");
 	if(!fhandle)
 	{
@@ -201,26 +225,27 @@ void gbox_write_peer_onl(void)
 		if(cl->gbox && cl->typ == 'p')
 		{
 			struct gbox_peer *peer = cl->gbox;
+			IN_ADDR_T peer_ip = gbox_get_peer_ip(cl);
 			if (peer->online)
 			{
 				fprintf(fhandle, "1 %s %s %04X 2.%02X %s\n", cl->reader->device,
-					cs_inet_ntoa(cl->ip), peer->gbox.id, peer->gbox.minor_version, cl->reader->description ? cl->reader->description : "");
+					cs_inet_ntoa(peer_ip), peer->gbox.id, peer->gbox.minor_version, cl->reader->description ? cl->reader->description : "");
 
 				if (!peer->onlinestat)
 				{
 					peer->onlinestat = 1;
 					cs_log("comeONLINE: %s %s boxid: %04X (%s) v2.%02X cards:%d", cl->reader->device,
-						cs_inet_ntoa(cl->ip), peer->gbox.id, cl->reader->description ? cl->reader->description : "-", peer->gbox.minor_version, peer->filtered_cards);
+						cs_inet_ntoa(peer_ip), peer->gbox.id, cl->reader->description ? cl->reader->description : "-", peer->gbox.minor_version, peer->filtered_cards);
 					write_msg_info(cl, MSGID_COMEONLINE, 0, peer->filtered_cards);
 				}
 			}
 			else
 			{
-				fprintf(fhandle, "0 %s %s %04X 0.00 %s\n", cl->reader->device, cs_inet_ntoa(cl->ip),peer->gbox.id, cl->reader->description ? cl->reader->description : "");
+				fprintf(fhandle, "0 %s %s %04X 0.00 %s\n", cl->reader->device, cs_inet_ntoa(peer_ip), peer->gbox.id, cl->reader->description ? cl->reader->description : "");
 				if (peer->onlinestat)
 				{
 					peer->onlinestat = 0;
-					cs_log("goneOFFLINE: %s %s boxid: %04X (%s)",cl->reader->device, cs_inet_ntoa(cl->ip),peer->gbox.id, cl->reader->description ? cl->reader->description : "-");
+					cs_log("goneOFFLINE: %s %s boxid: %04X (%s)", cl->reader->device, cs_inet_ntoa(peer_ip), peer->gbox.id, cl->reader->description ? cl->reader->description : "-");
 					write_msg_info(cl, MSGID_GONEOFFLINE, 0, 0);
 				}
 			}
@@ -233,21 +258,317 @@ void gbox_write_peer_onl(void)
 
 void gbox_write_version(void)
 {
-	char *fext = FILE_GBOX_VERSION;
-	char *fname = get_gbox_tmp_fname(fext);
+	char fname[128];
+	gbox_build_tmp_fname(fname, sizeof(fname), FILE_GBOX_VERSION);
 	FILE *fhandle = fopen(fname, "w");
 	if(!fhandle)
 	{
-		cs_log("Couldn't open %s: %s", get_gbox_tmp_fname(FILE_GBOX_VERSION), strerror(errno));
+		cs_log("Couldn't open %s: %s", fname, strerror(errno));
 		return;
 	}
 	fprintf(fhandle, "%02X.%02X  my-id: %04X rev: %01X.%01X\n", LOCAL_GBOX_MAJOR_VERSION, cfg.gbox_my_vers, local_gbox.id, local_gbx_rev >> 4, local_gbx_rev & 0xf);
 	fclose(fhandle);
 }
 
-void hostname2ip(char *hostname, IN_ADDR_T *ip)
+bool gbox_is_ipv6_fallback_errno(int err)
 {
-	cs_resolve(hostname, ip, NULL, NULL);
+	switch(err)
+	{
+		case ENETUNREACH:
+		case EHOSTUNREACH:
+		case EADDRNOTAVAIL:
+		case EAFNOSUPPORT:
+		case EACCES:
+		case EINVAL:
+		case ENETDOWN:
+			return true;
+		default:
+			return false;
+	}
+}
+
+bool gbox_dest_is_confirmed(bool dest_confirmed, uint8_t unanswered_hellos)
+{
+	return dest_confirmed && unanswered_hellos < GBOX_DEST_UNCONFIRMED_HELLOS;
+}
+
+bool gbox_pick_addr(const IN_ADDR_T *addrs, size_t count, int family, const IN_ADDR_T *preferred_ip, IN_ADDR_T *out_ip)
+{
+	set_null_ip(out_ip);
+	if(!addrs || !count)
+		{ return false; }
+
+	IN_ADDR_T pref = get_null_ip();
+	bool has_pref = false;
+	if(preferred_ip)
+	{
+		pref = *preferred_ip;
+		has_pref = IP_ISSET(pref);
+	}
+
+	bool found = false;
+#ifdef IPV6SUPPORT
+	bool found_v6 = false;
+#endif
+	IN_ADDR_T first_ip = get_null_ip();
+	size_t i;
+
+	for(i = 0; i < count; i++)
+	{
+		IN_ADDR_T candidate = addrs[i];
+		if(!IP_ISSET(candidate))
+			{ continue; }
+#ifdef IPV6SUPPORT
+		bool cand_is_v4 = IN6_IS_ADDR_V4MAPPED(&candidate) || IN6_IS_ADDR_V4COMPAT(&candidate);
+		if(family == AF_INET && !cand_is_v4)
+			{ continue; }
+		if(family == AF_INET6 && cand_is_v4)
+			{ continue; }
+#else
+		if(family != AF_INET && family != AF_UNSPEC)
+			{ continue; }
+#endif
+		if(has_pref && IP_EQUAL(candidate, pref))
+		{
+			IP_ASSIGN(*out_ip, candidate);
+			return true;
+		}
+		if(!found)
+		{
+			IP_ASSIGN(first_ip, candidate);
+			found = true;
+#ifdef IPV6SUPPORT
+			found_v6 = !cand_is_v4;
+#endif
+		}
+#ifdef IPV6SUPPORT
+		else if(family == AF_UNSPEC && !found_v6 && !cand_is_v4)
+		{
+			IP_ASSIGN(first_ip, candidate);
+			found_v6 = true;
+		}
+#endif
+	}
+
+	if(found)
+		{ IP_ASSIGN(*out_ip, first_ip); }
+	return found;
+}
+
+enum gbox_ip_action gbox_eval_incoming_ip(enum gbox_dns_match incoming_match, bool incoming_is_v4,
+	enum gbox_dns_match proxy_match, bool peer_online, bool dest_confirmed, bool is_reply,
+	bool incoming_was_verified, bool ipv4force, time_t now, time_t last_ipchange_reconnect)
+{
+	if(incoming_match == GBOX_DNS_ERROR)
+	{
+		// Never treat a transient DNS lookup failure as an IP change.
+		if(peer_online && incoming_was_verified)
+			{ return GBOX_IP_ACCEPT_KEEP; }
+		return GBOX_IP_DROP_THROTTLED;
+	}
+
+	if(incoming_match == GBOX_DNS_MATCH)
+	{
+		if(ipv4force && !incoming_is_v4)
+		{
+			// Honor ipv4force for outbound traffic without rejecting a verified IPv6 source.
+			return GBOX_IP_ACCEPT_KEEP;
+		}
+		bool proxy_still_valid = (proxy_match != GBOX_DNS_NO_MATCH);
+		if(proxy_still_valid && (dest_confirmed || is_reply))
+		{
+			// Keep a valid destination that is already confirmed or just proven reachable by a reply.
+			return GBOX_IP_ACCEPT_KEEP;
+		}
+		if(peer_online)
+		{
+			if(proxy_match == GBOX_DNS_NO_MATCH)
+			{
+				if(last_ipchange_reconnect && llabs((int64_t)now - (int64_t)last_ipchange_reconnect) < GBOX_IPCHANGE_RECONNECT_MIN)
+					{ return GBOX_IP_DROP_THROTTLED; }
+				return GBOX_IP_RECONNECT;
+			}
+			// Online only from unsolicited Hellos without a confirmed destination (e.g. DS-Lite/CGNAT
+			// dead IPv4 A record while peer reaches us over IPv6): adopt the verified source.
+			return GBOX_IP_ACCEPT_ADOPT;
+		}
+		return GBOX_IP_ACCEPT_ADOPT;
+	}
+
+	// GBOX_DNS_NO_MATCH: incoming IP is not in the peer's current DNS records.
+	if(last_ipchange_reconnect && llabs((int64_t)now - (int64_t)last_ipchange_reconnect) < GBOX_IPCHANGE_RECONNECT_MIN)
+	{
+		return GBOX_IP_DROP_THROTTLED;
+	}
+	return GBOX_IP_RECONNECT;
+}
+
+enum gbox_hello_retry_action gbox_eval_hello_retry(bool initialized, bool online, bool has_user,
+	bool ignored, bool ipv4force, bool ipv6_avail, bool cur_ip_is_v6, bool ipv6_fallback_tried,
+	int64_t elapsed, int64_t reconnect_interval)
+{
+	if(!initialized)
+		{ return GBOX_RETRY_INIT; }
+	if(online || has_user || ignored)
+		{ return GBOX_RETRY_NONE; }
+	if(reconnect_interval <= 0)
+		{ reconnect_interval = DEFAULT_GBOX_RECONNECT; }
+	if(elapsed >= reconnect_interval)
+		{ return GBOX_RETRY_PERIODIC; }
+	if(!ipv4force && ipv6_avail && cur_ip_is_v6 && !ipv6_fallback_tried && elapsed >= GBOX_IPV6_FALLBACK_TIME)
+		{ return GBOX_RETRY_IPV6_FALLBACK; }
+	return GBOX_RETRY_NONE;
+}
+
+static bool gbox_resolve_family(const char *hostname, int family, const IN_ADDR_T *preferred_ip, IN_ADDR_T *out_ip, int *out_gai_err)
+{
+	set_null_ip(out_ip);
+	if(out_gai_err)
+		{ *out_gai_err = 0; }
+	if(!hostname || !hostname[0])
+		{ return false; }
+
+	struct addrinfo hints, *res = NULL, *ai;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_socktype = SOCK_DGRAM;
+	hints.ai_protocol = IPPROTO_UDP;
+	hints.ai_family = family;
+
+	int err = getaddrinfo(hostname, NULL, &hints, &res);
+	if(err != 0 || !res)
+	{
+		if(out_gai_err)
+			{ *out_gai_err = err; }
+		if(res) { freeaddrinfo(res); }
+		return false;
+	}
+
+	IN_ADDR_T pref = get_null_ip();
+	bool has_pref = false;
+	if(preferred_ip)
+	{
+		pref = *preferred_ip;
+		has_pref = IP_ISSET(pref);
+	}
+
+	IN_ADDR_T addrs[64];
+	size_t count = 0;
+	for(ai = res; ai; ai = ai->ai_next)
+	{
+		if(!ai->ai_addr) { continue; }
+		IN_ADDR_T candidate = get_null_ip();
+#ifdef IPV6SUPPORT
+		if(ai->ai_family == AF_INET)
+		{
+			cs_in6addr_ipv4map(&candidate, ((const struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr);
+		}
+		else if(ai->ai_family == AF_INET6)
+		{
+			IP_ASSIGN(candidate, ((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr);
+		}
+		else
+		{
+			continue;
+		}
+#else
+		if(ai->ai_family == AF_INET)
+		{
+			candidate = ((const struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr;
+		}
+		else
+		{
+			continue;
+		}
+#endif
+		if(has_pref && IP_EQUAL(candidate, pref))
+		{
+			IP_ASSIGN(*out_ip, candidate);
+			freeaddrinfo(res);
+			return true;
+		}
+		if(count < ARRAY_SIZE(addrs))
+		{
+			IP_ASSIGN(addrs[count], candidate);
+			count++;
+		}
+	}
+
+	freeaddrinfo(res);
+	return gbox_pick_addr(addrs, count, family, preferred_ip, out_ip);
+}
+
+static bool gbox_resolve_peer_ip(struct s_reader *rdr, uint8_t prefer_ipv4, const IN_ADDR_T *current_ip, IN_ADDR_T *out_ip, bool log_err)
+{
+	set_null_ip(out_ip);
+	if(!rdr || !rdr->device[0])
+		{ return false; }
+
+	bool ok = false;
+	int gai_err = 0;
+#ifdef IPV6SUPPORT
+	if(rdr->ipv4force || !cs_ipv6_available())
+	{
+		ok = gbox_resolve_family(rdr->device, AF_INET, current_ip, out_ip, &gai_err);
+	}
+	else if(prefer_ipv4)
+	{
+		ok = gbox_resolve_family(rdr->device, AF_INET, current_ip, out_ip, &gai_err);
+		if(!ok)
+			{ ok = gbox_resolve_family(rdr->device, AF_INET6, current_ip, out_ip, &gai_err); }
+	}
+	else
+	{
+		ok = gbox_resolve_family(rdr->device, AF_UNSPEC, current_ip, out_ip, &gai_err);
+	}
+#else
+	(void)prefer_ipv4;
+	ok = gbox_resolve_family(rdr->device, AF_INET, current_ip, out_ip, &gai_err);
+#endif
+
+	if(!ok && log_err)
+		{ cs_log("can't resolve %s, error: %s", rdr->device, gai_err ? gai_strerror(gai_err) : "unknown"); }
+	return ok;
+}
+
+static bool gbox_gai_is_no_match(int err)
+{
+	if(err == EAI_NONAME)
+		{ return true; }
+#ifdef EAI_NODATA
+	if(err == EAI_NODATA)
+		{ return true; }
+#endif
+#ifdef EAI_ADDRFAMILY
+	if(err == EAI_ADDRFAMILY)
+		{ return true; }
+#endif
+	return false;
+}
+
+static enum gbox_dns_match gbox_host_matches_ip(struct s_reader *rdr, const IN_ADDR_T *ip)
+{
+	if(!rdr || !rdr->device[0] || !ip)
+		{ return GBOX_DNS_NO_MATCH; }
+
+	IN_ADDR_T target = *ip;
+	if(!IP_ISSET(target))
+		{ return GBOX_DNS_NO_MATCH; }
+
+	int family = AF_INET;
+#ifdef IPV6SUPPORT
+	bool is_v4 = IN6_IS_ADDR_V4MAPPED(&target) || IN6_IS_ADDR_V4COMPAT(&target);
+	family = is_v4 ? AF_INET : AF_INET6;
+#endif
+
+	IN_ADDR_T matched_ip;
+	int gai_err = 0;
+	if(!gbox_resolve_family(rdr->device, family, &target, &matched_ip, &gai_err))
+	{
+		if(gai_err != 0 && !gbox_gai_is_no_match(gai_err))
+			{ return GBOX_DNS_ERROR; }
+		return GBOX_DNS_NO_MATCH;
+	}
+	return IP_EQUAL(matched_ip, target) ? GBOX_DNS_MATCH : GBOX_DNS_NO_MATCH;
 }
 
 uint16_t gbox_convert_password_to_id(uint32_t password)
@@ -307,8 +628,9 @@ struct s_client *get_gbox_proxy(uint16_t gbox_id)
 void remove_peer_crd_file(struct s_client *proxy)
 {
 	char buff[64];
+	char fname[128];
 	snprintf(buff, sizeof(buff),"cards_to_%.24s", proxy->reader->label);
-	char *fname = get_gbox_tmp_fname(buff);
+	gbox_build_tmp_fname(fname, sizeof(fname), buff);
 
 	if(file_exists(fname))
 		{
@@ -323,7 +645,11 @@ static int8_t gbox_peer_online(struct gbox_peer *peer, uint8_t online)
 {
 	if (!peer) { return -1; }
 
+	SAFE_MUTEX_LOCK(&local_gbox_init_lock);
 	peer->online = online;
+	if(online)
+		{ peer->ipv6_fallback_tried = 0; }
+	SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
 	gbox_write_peer_onl();
 	return 0;
 }
@@ -339,6 +665,13 @@ static int8_t gbox_clear_peer(struct gbox_peer *peer)
 	peer->next_hello = 0;
 	peer->authstat = 0;
 	peer->crd_crc_change = 1;
+	SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+	peer->dest_confirmed = 0;
+	peer->unanswered_hellos = 0;
+	set_null_ip(&peer->verified_src_ip);
+	peer->verified_src_time = 0;
+	peer->last_dns_err_time = 0;
+	SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
 	gbox_delete_cards(GBOX_DELETE_FROM_PEER, peer->gbox.id);
 	gbox_peer_online(peer, GBOX_PEER_OFFLINE);
 
@@ -384,19 +717,20 @@ static uint8_t calc_slot(uint8_t slot)
 	return cslot;
 }
 
-uint16_t count_send_cards(struct s_client *proxy)
+static uint16_t count_send_cards(struct s_client *proxy, struct s_auth *account)
 {
 	uint16_t nbcards = 0;
 	struct gbox_peer *peer = proxy->gbox;
 	struct gbox_card *card;
+	if(!account) { return 0; }
 	if(gbox_count_cards() > 0)
 	{
 		GBOX_CARDS_ITER *gci = gbox_cards_iter_create();
 		while((card = gbox_cards_iter_next(gci)))
 		{
-			if(chk_ctab(gbox_get_caid(card->caprovid), &peer->my_user->account->ctab) && (card->lvl > 0) &&
+			if(chk_ctab(gbox_get_caid(card->caprovid), &account->ctab) && (card->lvl > 0) &&
 #ifdef MODULE_CCCAM
-				(card->dist <= peer->my_user->account->cccmaxhops)  &&
+				(card->dist <= account->cccmaxhops)  &&
 #endif
 				(!card->origin_peer || (card->origin_peer && card->origin_peer->gbox.id != peer->gbox.id)))
 			{
@@ -444,24 +778,117 @@ uint16_t count_send_cards(struct s_client *proxy)
 
 void gbox_send(struct s_client *cli, uint8_t *buf, int32_t l)
 {
-	struct gbox_peer *peer = cli->gbox;
+	if(!cli || !cli->gbox || !cli->reader || cli->udp_fd <= 0 || !buf || l <= 0)
+		{ return; }
 
-	cs_log_dump_dbg(D_READER, buf, l, "<- data to %s (%d bytes):", cli->reader->label, l);
+	struct gbox_peer *peer = cli->gbox;
+	struct s_reader *rdr = cli->reader;
+	if(rdr->r_port <= 0 || rdr->r_port > 65535)
+	{
+		cs_log_dbg(D_READER, "invalid port %d for %s", rdr->r_port, rdr->label);
+		return;
+	}
+
+	cs_log_dump_dbg(D_READER, buf, l, "<- data to %s (%d bytes):", rdr->label, l);
+
+	IN_ADDR_T dst_ip;
+	uint8_t prefer_ipv4;
+	uint32_t gen;
+	SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+	IP_ASSIGN(dst_ip, cli->ip);
+	prefer_ipv4 = peer->prefer_ipv4;
+	gen = peer->addr_gen;
+	SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
 
 	IN_ADDR_T peer_ip = get_null_ip();
-	hostname2ip(cli->reader->device, &peer_ip);
-	if(IP_ISSET(peer_ip))
+	bool resolved = gbox_resolve_peer_ip(rdr, prefer_ipv4, &dst_ip, &peer_ip, false) && IP_ISSET(peer_ip);
+	if(resolved)
 	{
-		IP_ASSIGN(SIN_GET_ADDR(cli->udp_sa), peer_ip);
+		IP_ASSIGN(dst_ip, peer_ip);
 	}
+
+	struct SOCKADDR dst_sa;
+	socklen_t dst_sa_len = 0;
+
+	SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+	if(peer->addr_gen != gen)
+	{
+		// Another thread updated the peer address/family while DNS was running; use the newer address.
+		IP_ASSIGN(dst_ip, cli->ip);
+		gen = peer->addr_gen;
+	}
+	else if(resolved)
+	{
+		dst_sa_len = cs_sockaddr(&dst_sa, &dst_ip, (uint16_t)rdr->r_port);
+		if(dst_sa_len)
+		{
+			if(!IP_EQUAL(cli->ip, dst_ip))
+			{
+				IP_ASSIGN(cli->ip, dst_ip);
+				peer->dest_confirmed = 0;
+				peer->unanswered_hellos = 0;
+				peer->addr_gen++;
+				gen = peer->addr_gen;
+			}
+			cli->udp_sa = dst_sa;
+			cli->udp_sa_len = dst_sa_len;
+		}
+	}
+	SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+
 	// A temporary lookup failure must not erase the last resolved address.
-	if(!IP_ISSET(SIN_GET_ADDR(cli->udp_sa))) { return; }
-	SIN_GET_FAMILY(cli->udp_sa) = AF_INET;
-	SIN_GET_PORT(cli->udp_sa) = htons((uint16_t)cli->reader->r_port);
+	if(!IP_ISSET(dst_ip)) { return; }
+
+	if(!dst_sa_len)
+	{
+		dst_sa_len = cs_sockaddr(&dst_sa, &dst_ip, (uint16_t)rdr->r_port);
+		if(!dst_sa_len)
+		{
+			cs_log_dbg(D_READER, "cannot build destination address for %s (%s:%d): %s",
+				rdr->label, cs_inet_ntoa(dst_ip), rdr->r_port, strerror(errno));
+			return;
+		}
+	}
 
 	gbox_encrypt(buf, l, peer->gbox.password);
-	sendto(cli->udp_fd, buf, l, 0, (struct sockaddr *)&cli->udp_sa, cli->udp_sa_len);
-	cs_log_dump_dbg(D_READER, buf, l, "<- encrypted data to %s (%d bytes):", cli->reader->label, l);
+	if(sendto(cli->udp_fd, buf, l, 0, (struct sockaddr *)&dst_sa, dst_sa_len) < 0)
+	{
+		int send_errno = errno;
+#ifdef IPV6SUPPORT
+		if(!rdr->ipv4force && !IN6_IS_ADDR_V4MAPPED(&dst_ip) && !IN6_IS_ADDR_V4COMPAT(&dst_ip) &&
+			gbox_is_ipv6_fallback_errno(send_errno))
+		{
+			IN_ADDR_T v4_ip = get_null_ip();
+			if(gbox_resolve_family(rdr->device, AF_INET, NULL, &v4_ip, NULL) && IP_ISSET(v4_ip))
+			{
+				dst_sa_len = cs_sockaddr(&dst_sa, &v4_ip, (uint16_t)rdr->r_port);
+				if(dst_sa_len && sendto(cli->udp_fd, buf, l, 0, (struct sockaddr *)&dst_sa, dst_sa_len) >= 0)
+				{
+					SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+					if(peer->addr_gen == gen)
+					{
+						IP_ASSIGN(cli->ip, v4_ip);
+						cli->udp_sa = dst_sa;
+						cli->udp_sa_len = dst_sa_len;
+						peer->prefer_ipv4 = 1;
+						peer->dest_confirmed = 0;
+						peer->unanswered_hellos = 0;
+						peer->addr_gen++;
+					}
+					SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+					cs_log("IPv6 send to %s (%s:%d) failed (%s), falling back to IPv4 %s",
+						rdr->label, cs_inet_ntoa(dst_ip), rdr->r_port, strerror(send_errno), cs_inet_ntoa(v4_ip));
+					cs_log_dump_dbg(D_READER, buf, l, "<- encrypted data to %s (%d bytes):", rdr->label, l);
+					return;
+				}
+			}
+		}
+#endif
+		cs_log_dbg(D_READER, "sendto %s (%s:%d) failed (errno=%d %s)",
+			rdr->label, cs_inet_ntoa(dst_ip), rdr->r_port, send_errno, strerror(send_errno));
+		return;
+	}
+	cs_log_dump_dbg(D_READER, buf, l, "<- encrypted data to %s (%d bytes):", rdr->label, l);
 }
 
 void gbox_send_hello_packet(struct s_client *cli, int8_t packet, uint8_t *outbuf, uint8_t *ptr, int32_t nbcards, uint8_t hello_stat)
@@ -487,8 +914,8 @@ void gbox_send_hello_packet(struct s_client *cli, int8_t packet, uint8_t *outbuf
 		memcpy(++ptr, gbox_get_my_checkcode(), 7);
 
 		ptr += 7;
-		*ptr = local_gbox.minor_version;
-		*(++ptr) = local_gbox.cpu_api;
+		*ptr = cfg.gbox_my_vers;
+		*(++ptr) = gbox_get_my_cpu_api();
 		memcpy(++ptr, cfg.gbox_hostname, hostname_len);
 		ptr += hostname_len;
 		*ptr = hostname_len;
@@ -547,10 +974,18 @@ void gbox_send_hello(struct s_client *proxy, uint8_t hello_stat)
 		return;
 	}
 
-	if(hello_stat > GBOX_STAT_HELLOL && (!peer->my_user || !peer->my_user->account))
+	struct s_auth *account = NULL;
+	if(hello_stat > GBOX_STAT_HELLOL)
 	{
-		cs_log("ERROR: Invalid peer try to call 'gbox_send_hello'");
-		return;
+		SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+		if(peer->my_user)
+			{ account = peer->my_user->account; }
+		SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
+		if(!account)
+		{
+			cs_log("ERROR: Invalid peer try to call 'gbox_send_hello'");
+			return;
+		}
 	}
 
 	uint16_t sendcrds = 0;
@@ -566,11 +1001,12 @@ void gbox_send_hello(struct s_client *proxy, uint8_t hello_stat)
 	{
 		if(hello_stat > GBOX_STAT_HELLOL)
 		{
-			uint16_t nb_send_cards = count_send_cards(proxy);
+			uint16_t nb_send_cards = count_send_cards(proxy, account);
 
 			char buff[64];
+			char fname[128];
 			snprintf(buff, sizeof(buff),"cards_to_%.24s", proxy->reader->label);
-			char *fname = get_gbox_tmp_fname(buff);
+			gbox_build_tmp_fname(fname, sizeof(fname), buff);
 
 			FILE *fhandle = fopen(fname, "w");
 			if(!fhandle)
@@ -587,9 +1023,9 @@ void gbox_send_hello(struct s_client *proxy, uint8_t hello_stat)
 				//send to user only cards which matching CAID from account and lvl > 0
 				//and cccmaxhops from account
 				//do not send peer cards back
-				if(chk_ctab(gbox_get_caid(card->caprovid), &peer->my_user->account->ctab) && (card->lvl > 0) &&
+				if(chk_ctab(gbox_get_caid(card->caprovid), &account->ctab) && (card->lvl > 0) &&
 #ifdef MODULE_CCCAM
-				(card->dist <= peer->my_user->account->cccmaxhops) &&
+				(card->dist <= account->cccmaxhops) &&
 #endif
 				(!card->origin_peer || (card->origin_peer && card->origin_peer->gbox.id != peer->gbox.id)))
 			{
@@ -717,18 +1153,64 @@ void gbox_send_hello(struct s_client *proxy, uint8_t hello_stat)
 	}// end if gbox_count_cards > 0
 
 	gbox_send_hello_packet(proxy, 0x80 | packet, buf, ptr, nbcards, hello_stat); //last packet has bit 0x80 set
+	SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+	if(peer->unanswered_hellos < 0xff)
+		{ peer->unanswered_hellos++; }
+	if(!gbox_dest_is_confirmed(peer->dest_confirmed != 0, peer->unanswered_hellos))
+		{ peer->dest_confirmed = 0; }
+	SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
 }
 
 void gbox_reconnect_peer(struct s_client *cl)
 {
+	if(!cl || !cl->gbox || !cl->reader)
+		{ return; }
+
 	struct gbox_peer *peer = cl->gbox;
-	hostname2ip(cl->reader->device, &SIN_GET_ADDR(cl->udp_sa));
-	SIN_GET_FAMILY(cl->udp_sa) = AF_INET;
-	SIN_GET_PORT(cl->udp_sa) = htons((uint16_t)cl->reader->r_port);
-	hostname2ip(cl->reader->device, &(cl->ip));
+	struct s_reader *rdr = cl->reader;
+
+	if(!rdr->enable)
+	{
+		gbox_reinit_proxy(cl);
+		return;
+	}
+
+	IN_ADDR_T prev_ip;
+	uint8_t prefer_ipv4;
+	uint32_t gen;
+
+	SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+	IP_ASSIGN(prev_ip, cl->ip);
+	prefer_ipv4 = peer->prefer_ipv4;
+	gen = peer->addr_gen;
+	SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+
+	IN_ADDR_T peer_ip = get_null_ip();
+	if(gbox_resolve_peer_ip(rdr, prefer_ipv4, &prev_ip, &peer_ip, true) && IP_ISSET(peer_ip))
+	{
+		struct SOCKADDR dst_sa;
+		socklen_t dst_sa_len = cs_sockaddr(&dst_sa, &peer_ip, (uint16_t)rdr->r_port);
+		if(dst_sa_len)
+		{
+			SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+			if(peer->addr_gen == gen)
+			{
+				IP_ASSIGN(cl->ip, peer_ip);
+				cl->udp_sa = dst_sa;
+				cl->udp_sa_len = dst_sa_len;
+				peer->addr_gen++;
+			}
+			SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+		}
+	}
+
 	gbox_reinit_proxy(cl);
+	SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+	peer->last_hello = time(NULL);
+	bool has_user_account = (peer->my_user && peer->my_user->account);
+	SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
 	cs_log("reconnect %s  peer: %04X", username(cl), peer->gbox.id);
-	gbox_send_hello(cl, GBOX_STAT_HELLOS);
+	gbox_send_hello(cl, has_user_account ? GBOX_STAT_HELLOS : GBOX_STAT_HELLOL);
 	return;
 }
 
@@ -817,7 +1299,9 @@ static int8_t gbox_auth_client(struct s_client *cli, uint32_t gbox_password)
 			cli->account = account;
 			cli->grp = account->grp;
 			cli->lastecm = time(NULL);
+			SAFE_MUTEX_LOCK(&local_gbox_init_lock);
 			peer->my_user = cli;
+			SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
 			return 0;
 		}
 	}
@@ -945,10 +1429,11 @@ static void gbox_send_my_checkcode(struct s_client *cli)
 	memcpy(outbuf + 10, gbox_get_my_checkcode(), 7);
 	gbox_send(cli, outbuf, 17);
 	cs_log_dump_dbg(D_READER, gbox_get_my_checkcode(), 7, "<- my checkcode to %s:", cli->reader->label);
+	IN_ADDR_T cli_ip = gbox_get_peer_ip(cli);
 		if (cfg.log_hello)
-			{ cs_log("<- HelloC my checkcode to %s (%s:%d)", cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port);}
+			{ cs_log("<- HelloC my checkcode to %s (%s:%d)", cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port);}
 		else
-			{ cs_log_dbg(D_READER,"<- HelloC my checkcode to %s (%s:%d)", cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port);}
+			{ cs_log_dbg(D_READER,"<- HelloC my checkcode to %s (%s:%d)", cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port);}
 	return;
 }
 
@@ -967,12 +1452,15 @@ int32_t gbox_cmd_hello_rcvd(struct s_client *cli, uint8_t *data, int32_t n)
 
 	if(!(gbox_decode_cmd(data) == MSG_HELLO1))
 	{
-		gbox_decompress(data, &payload_len);
+		if(gbox_decompress(data, &payload_len, RECEIVE_BUFFER_SIZE) < 0)
+			{ return -1; }
 		cs_log_dump_dbg(D_READER, data, payload_len, "-> data decompressed (%d bytes):", payload_len);
 		ptr = data + 12;
 	}
 	else
 	{
+		if(payload_len < 12)
+			{ return -1; }
 		ptr = data + 11;
 		cs_log_dump_dbg(D_READER, data, payload_len, "decrypted data (%d bytes):", payload_len);
 	}
@@ -1045,6 +1533,7 @@ int32_t gbox_cmd_hello_rcvd(struct s_client *cli, uint8_t *data, int32_t n)
 		}
 		else // last packet of Hello
 		{
+			IN_ADDR_T cli_ip = gbox_get_peer_ip(cli);
 			peer->filtered_cards = gbox_count_peer_cards(peer->gbox.id);
 
 			if(!data[10])
@@ -1054,9 +1543,9 @@ int32_t gbox_cmd_hello_rcvd(struct s_client *cli, uint8_t *data, int32_t n)
 				{
 					gbox_peer_online(peer, GBOX_PEER_ONLINE);
 					if(cfg.log_hello)
-						{ cs_log("-> HelloL from %s (%s:%d) v2.%02X", cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port, peer->gbox.minor_version);}
+						{ cs_log("-> HelloL from %s (%s:%d) v2.%02X", cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port, peer->gbox.minor_version);}
 					else
-						{ cs_log_dbg(D_READER,"-> HelloL from %s (%s:%d) v2.%02X", cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port, peer->gbox.minor_version);}
+						{ cs_log_dbg(D_READER,"-> HelloL from %s (%s:%d) v2.%02X", cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port, peer->gbox.minor_version);}
 				}
 				else
 				{
@@ -1073,17 +1562,17 @@ int32_t gbox_cmd_hello_rcvd(struct s_client *cli, uint8_t *data, int32_t n)
 									is_helloL = 1;
 									gbox_peer_online(peer, GBOX_PEER_ONLINE);
 									if(cfg.log_hello)
-										{ cs_log("-> HelloL from %s (%s:%d) v2.%02X with %d cards", cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port, peer->gbox.minor_version, peer->filtered_cards); }
+										{ cs_log("-> HelloL from %s (%s:%d) v2.%02X with %d cards", cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port, peer->gbox.minor_version, peer->filtered_cards); }
 									else
-										{cs_log_dbg(D_READER,"-> HelloL from %s (%s:%d) v2.%02X with %d cards", cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port, peer->gbox.minor_version, peer->filtered_cards); }
+										{cs_log_dbg(D_READER,"-> HelloL from %s (%s:%d) v2.%02X with %d cards", cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port, peer->gbox.minor_version, peer->filtered_cards); }
 								}
 						}
 					if(!is_helloL)
 						{
 							if(cfg.log_hello)
-								{ cs_log("-> HelloS from %s (%s:%d) v2.%02X with %d cards", cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port, peer->gbox.minor_version, peer->filtered_cards); }
+								{ cs_log("-> HelloS from %s (%s:%d) v2.%02X with %d cards", cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port, peer->gbox.minor_version, peer->filtered_cards); }
 							else
-								{ cs_log_dbg(D_READER,"-> HelloS in %d packets from %s (%s:%d) v2.%02X with %d cards filtered to %d cards", (data[0x0B] & 0x0f)+1, cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port, peer->gbox.minor_version, peer->total_cards, peer->filtered_cards); }
+								{ cs_log_dbg(D_READER,"-> HelloS in %d packets from %s (%s:%d) v2.%02X with %d cards filtered to %d cards", (data[0x0B] & 0x0f)+1, cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port, peer->gbox.minor_version, peer->total_cards, peer->filtered_cards); }
 						}
 				}
 				cli->last = time((time_t *)0);
@@ -1091,6 +1580,10 @@ int32_t gbox_cmd_hello_rcvd(struct s_client *cli, uint8_t *data, int32_t n)
 			}
 			else
 			{
+				SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+				peer->dest_confirmed = 1;
+				peer->unanswered_hellos = 0;
+				SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
 				if(peer->crd_crc_change)
 					{
 						peer->crd_crc_change = 0;
@@ -1107,9 +1600,9 @@ int32_t gbox_cmd_hello_rcvd(struct s_client *cli, uint8_t *data, int32_t n)
 			cli->last = time((time_t *)0);
 
 				if (cfg.log_hello)
-					{ cs_log("-> HelloR from %s (%s:%d) v2.%02X with %d cards", cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port, peer->gbox.minor_version, peer->filtered_cards); }
+					{ cs_log("-> HelloR from %s (%s:%d) v2.%02X with %d cards", cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port, peer->gbox.minor_version, peer->filtered_cards); }
 				else
-					{ cs_log_dbg(D_READER,"-> HelloR in %d packets from %s (%s:%d) v2.%02X with %d cards filtered to %d cards", (data[0x0B] & 0x0f)+1, cli->reader->label, cs_inet_ntoa(cli->ip), cli->reader->r_port, peer->gbox.minor_version, peer->total_cards, peer->filtered_cards);}
+					{ cs_log_dbg(D_READER,"-> HelloR in %d packets from %s (%s:%d) v2.%02X with %d cards filtered to %d cards", (data[0x0B] & 0x0f)+1, cli->reader->label, cs_inet_ntoa(cli_ip), cli->reader->r_port, peer->gbox.minor_version, peer->total_cards, peer->filtered_cards);}
 //				cs_sleepms(1000); //add some delay like gbox.net?
 				gbox_send_my_checkcode(cli);
 			}
@@ -1232,11 +1725,17 @@ static int8_t gbox_incoming_ecm(struct s_client *cli, uint8_t *data, int32_t n)
 	uint8_t diffcheck = 0;
 
 	peer = cli->gbox;
-	if (!peer || !peer->my_user)
+	if(!peer)
 	{
 		return -1;
 	}
+	SAFE_MUTEX_LOCK(&local_gbox_init_lock);
 	cl = peer->my_user;
+	SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
+	if(!cl)
+	{
+		return -1;
+	}
 
 	if(n < 21)
 	{
@@ -1566,10 +2065,24 @@ int32_t gbox_recv_cmd_switch(struct s_client *proxy, uint8_t *data, int32_t n)
 			break;
 
 		case MSG_CW:
+			SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+			if(proxy->gbox)
+			{
+				((struct gbox_peer *)proxy->gbox)->dest_confirmed = 1;
+				((struct gbox_peer *)proxy->gbox)->unanswered_hellos = 0;
+			}
+			SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
 			gbox_received_dcw(proxy, data, n);
 			break;
 
 		case MSG_CHECKCODE:
+			SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+			if(proxy->gbox)
+			{
+				((struct gbox_peer *)proxy->gbox)->dest_confirmed = 1;
+				((struct gbox_peer *)proxy->gbox)->unanswered_hellos = 0;
+			}
+			SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
 			diffcheck = gbox_checkcode_recvd(proxy, data + 10, 0);
 
 			if (cfg.log_hello)
@@ -1921,23 +2434,150 @@ static int8_t gbox_check_header_recvd(struct s_client *cli, struct s_client *pro
 		return -1;
 	}
 
-	if(!proxy)
+	if(!proxy || !peer)
 	{
 		return -1;
 	}
 
-	if(!IP_EQUAL(cli->ip, proxy->ip))
-	{
-		cs_log("IP change received - peer %04X. New IP = %s. Reconnecting...", cli->gbox_peer_id, cs_inet_ntoa(cli->ip));
-		restart_gbox_peer(NULL, 0, cli->gbox_peer_id);
-		//gbox_reconnect_peer(proxy);
-		write_msg_info(cli, MSGID_IPCHANGE, 0, 0);
-		return -1;
-	}
+	IN_ADDR_T proxy_ip;
+	IN_ADDR_T verified_src_ip;
+	time_t verified_src_time;
+	time_t last_dns_err_time;
+	bool dest_confirmed;
+	SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+	IP_ASSIGN(proxy_ip, proxy->ip);
+	IP_ASSIGN(verified_src_ip, peer->verified_src_ip);
+	verified_src_time = peer->verified_src_time;
+	last_dns_err_time = peer->last_dns_err_time;
+	dest_confirmed = gbox_dest_is_confirmed(peer->dest_confirmed != 0, peer->unanswered_hellos);
+	SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
 
-	if(!peer)
+	if(!IP_EQUAL(cli->ip, proxy_ip))
 	{
-		return -1;
+		time_t now = time(NULL);
+		SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+		bool peer_online = (peer->online != 0);
+		time_t last_ipchange_reconnect = peer->last_ipchange_reconnect;
+		SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
+
+#ifdef IPV6SUPPORT
+		bool incoming_is_v4 = IN6_IS_ADDR_V4MAPPED(&cli->ip) || IN6_IS_ADDR_V4COMPAT(&cli->ip);
+		bool ipv4force = (proxy->reader && proxy->reader->ipv4force);
+#else
+		bool incoming_is_v4 = true;
+		bool ipv4force = false;
+#endif
+		bool is_reply = (rcvd_header_cmd == MSG_CW || rcvd_header_cmd == MSG_CHECKCODE ||
+			((rcvd_header_cmd == MSG_HELLO || rcvd_header_cmd == MSG_HELLO1) && n >= 12 && data[10] != 0));
+		bool incoming_was_verified = IP_ISSET(verified_src_ip) && IP_EQUAL(cli->ip, verified_src_ip);
+		bool cache_fresh = incoming_was_verified && verified_src_time &&
+			llabs((int64_t)now - (int64_t)verified_src_time) < GBOX_VERIFIED_SRC_TTL;
+		bool dns_err_fresh = last_dns_err_time &&
+			llabs((int64_t)now - (int64_t)last_dns_err_time) < GBOX_DNS_ERR_TTL;
+
+		enum gbox_ip_action action;
+		enum gbox_dns_match ip_match = GBOX_DNS_NO_MATCH;
+
+		if(cache_fresh && ((ipv4force && !incoming_is_v4) || dest_confirmed || is_reply))
+		{
+			action = GBOX_IP_ACCEPT_KEEP;
+		}
+		else if(dns_err_fresh)
+		{
+			ip_match = GBOX_DNS_ERROR;
+			action = gbox_eval_incoming_ip(ip_match, incoming_is_v4, GBOX_DNS_ERROR,
+				peer_online, dest_confirmed, is_reply, incoming_was_verified, ipv4force,
+				now, last_ipchange_reconnect);
+		}
+		else
+		{
+			ip_match = gbox_host_matches_ip(proxy->reader, &cli->ip);
+			enum gbox_dns_match proxy_match = (ip_match == GBOX_DNS_MATCH) ?
+				gbox_host_matches_ip(proxy->reader, &proxy_ip) : GBOX_DNS_NO_MATCH;
+			time_t lookup_done = time(NULL);
+			SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+			if(ip_match == GBOX_DNS_ERROR || proxy_match == GBOX_DNS_ERROR)
+			{
+				peer->last_dns_err_time = lookup_done;
+			}
+			else
+			{
+				peer->last_dns_err_time = 0;
+			}
+			if(ip_match == GBOX_DNS_MATCH)
+			{
+				IP_ASSIGN(peer->verified_src_ip, cli->ip);
+				peer->verified_src_time = lookup_done;
+			}
+			SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+			action = gbox_eval_incoming_ip(ip_match, incoming_is_v4, proxy_match,
+				peer_online, dest_confirmed, is_reply, incoming_was_verified, ipv4force,
+				lookup_done, last_ipchange_reconnect);
+		}
+
+		if(action == GBOX_IP_ACCEPT_ADOPT)
+		{
+			struct SOCKADDR dst_sa;
+			socklen_t dst_sa_len = cs_sockaddr(&dst_sa, &cli->ip, (uint16_t)proxy->reader->r_port);
+			SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+			IP_ASSIGN(proxy->ip, cli->ip);
+			if(dst_sa_len)
+			{
+				proxy->udp_sa = dst_sa;
+				proxy->udp_sa_len = dst_sa_len;
+			}
+#ifdef IPV6SUPPORT
+			if(!ipv4force)
+				{ peer->prefer_ipv4 = incoming_is_v4 ? 1 : 0; }
+#endif
+			peer->dest_confirmed = 0;
+			peer->unanswered_hellos = 0;
+			peer->addr_gen++;
+			SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+			cs_log("peer %04X (%s) active IP updated to %s",
+				cli->gbox_peer_id, proxy->reader->device, cs_inet_ntoa(cli->ip));
+		}
+		else if(action == GBOX_IP_ACCEPT_KEEP)
+		{
+			cs_log_dbg(D_READER, "peer %04X (%s) verified packet from %s (keeping destination %s)",
+				cli->gbox_peer_id, proxy->reader->device, cs_inet_ntoa(cli->ip), cs_inet_ntoa(proxy_ip));
+		}
+		else if(action == GBOX_IP_DROP_THROTTLED)
+		{
+			cs_log_dbg(D_READER, "IP change reconnect throttled/deferred for peer %04X (source %s)",
+				cli->gbox_peer_id, cs_inet_ntoa(cli->ip));
+			return -1;
+		}
+		else // GBOX_IP_RECONNECT
+		{
+			SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+			peer->last_ipchange_reconnect = now;
+			SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
+			if(ip_match == GBOX_DNS_MATCH)
+			{
+				struct SOCKADDR dst_sa;
+				socklen_t dst_sa_len = cs_sockaddr(&dst_sa, &cli->ip, (uint16_t)proxy->reader->r_port);
+				SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+				IP_ASSIGN(proxy->ip, cli->ip);
+				if(dst_sa_len)
+				{
+					proxy->udp_sa = dst_sa;
+					proxy->udp_sa_len = dst_sa_len;
+				}
+#ifdef IPV6SUPPORT
+				if(!ipv4force)
+					{ peer->prefer_ipv4 = incoming_is_v4 ? 1 : 0; }
+#endif
+				peer->dest_confirmed = 0;
+				peer->unanswered_hellos = 0;
+				peer->addr_gen++;
+				SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+			}
+			cs_log("IP change received - peer %04X. New IP = %s. Reconnecting...", cli->gbox_peer_id, cs_inet_ntoa(cli->ip));
+			restart_gbox_peer(NULL, 0, cli->gbox_peer_id);
+			write_msg_info(cli, MSGID_IPCHANGE, 0, 0);
+			return -1;
+		}
 	}
 
 	if(!peer->authstat)
@@ -2072,7 +2712,7 @@ static void gbox_send_dcw(struct s_client *cl, ECM_REQUEST *er)
 	}
 	else
 	{
-		if (local_gbox.minor_version == 0x2A)
+		if (cfg.gbox_my_vers == 0x2A)
 		{
 			buf[37] = 0xff; // gbox.net sends 0xff
 			buf[38] = 0xff; // gbox.net sends 0xff
@@ -2284,8 +2924,6 @@ static int8_t init_local_gbox(void)
 	int32_t i;
 	local_gbox.id = 0;
 	local_gbox.password = 0;
-	local_gbox.minor_version = cfg.gbox_my_vers;
-	local_gbox.cpu_api = gbox_get_my_cpu_api();
 	init_gbox_cards_list();
 
 	if(!cfg.gbox_port[0])
@@ -2401,10 +3039,12 @@ static int32_t gbox_peer_init(struct s_client *cli)
 
 	set_null_ip(&cli->ip);
 
-	if((cli->udp_fd = socket(PF_INET, SOCK_DGRAM, IPPROTO_UDP)) < 0)
+	if((cli->udp_fd = cs_socket(SOCK_DGRAM, IPPROTO_UDP)) < 0)
 	{
 		cs_log("socket creation failed (errno=%d %s)", errno, strerror(errno));
+		cli->udp_fd = 0;
 		cs_disconnect_client(cli);
+		return -1;
 	}
 
 	int32_t opt = 1;
@@ -2415,10 +3055,9 @@ static int32_t gbox_peer_init(struct s_client *cli)
 	set_socket_priority(cli->udp_fd, cfg.netprio);
 
 	memset((char *)&cli->udp_sa, 0, sizeof(cli->udp_sa));
+	cli->udp_sa_len = 0;
 
 	cli->port = rdr->r_port;
-	SIN_GET_FAMILY(cli->udp_sa) = AF_INET;
-	SIN_GET_PORT(cli->udp_sa) = htons((uint16_t)rdr->r_port);
 	// UDP socket setup is local; DNS is retried by the initial-hello worker.
 	cli->pfd = cli->udp_fd;
 
@@ -2490,47 +3129,267 @@ static void gbox_init_local_cards(void)
 	gbox_add_local_cards();
 }
 
-int8_t gbox_reader_hello_pending(struct s_client *cli)
+static void gbox_retry_offline_hello(struct s_client *proxy, bool require_no_user)
+{
+	if(!proxy || !proxy->gbox || !proxy->reader || !proxy->reader->enable)
+		{ return; }
+
+	struct s_reader *rdr = proxy->reader;
+	struct gbox_peer *peer = proxy->gbox;
+	IN_ADDR_T prev_ip;
+	uint8_t prefer_ipv4;
+	uint32_t gen;
+
+	SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+	IP_ASSIGN(prev_ip, proxy->ip);
+	prefer_ipv4 = peer->prefer_ipv4;
+	gen = peer->addr_gen;
+	SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+
+	IN_ADDR_T peer_ip = get_null_ip();
+#ifdef IPV6SUPPORT
+	if(!rdr->ipv4force && cs_ipv6_available())
+	{
+		// On dual-stack hosts, alternate address family if the other family also resolves.
+		uint8_t alt_v4 = !prefer_ipv4;
+		if(gbox_resolve_family(rdr->device, alt_v4 ? AF_INET : AF_INET6, NULL, &peer_ip, NULL))
+		{
+			prefer_ipv4 = alt_v4;
+		}
+		else
+		{
+			gbox_resolve_peer_ip(rdr, prefer_ipv4, &prev_ip, &peer_ip, false);
+		}
+	}
+	else
+#endif
+	{
+		gbox_resolve_peer_ip(rdr, prefer_ipv4, &prev_ip, &peer_ip, false);
+	}
+
+	struct SOCKADDR dst_sa;
+	socklen_t dst_sa_len = 0;
+	if(IP_ISSET(peer_ip))
+	{
+		dst_sa_len = cs_sockaddr(&dst_sa, &peer_ip, (uint16_t)rdr->r_port);
+	}
+
+	cs_writelock(__func__, &peer->lock);
+	SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+	bool still_offline = !peer->online && (!require_no_user || !peer->my_user);
+	SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
+	if(still_offline)
+	{
+		if(dst_sa_len)
+		{
+			SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+			if(peer->addr_gen == gen)
+			{
+				if(!IP_EQUAL(peer_ip, prev_ip))
+				{
+					cs_log("%s: resolved ip=%s", rdr->device, cs_inet_ntoa(peer_ip));
+					peer->dest_confirmed = 0;
+					peer->unanswered_hellos = 0;
+				}
+				IP_ASSIGN(proxy->ip, peer_ip);
+				proxy->udp_sa = dst_sa;
+				proxy->udp_sa_len = dst_sa_len;
+				peer->prefer_ipv4 = prefer_ipv4;
+				peer->addr_gen++;
+			}
+			SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+		}
+		gbox_send_hello(proxy, GBOX_STAT_HELLOL);
+	}
+	cs_writeunlock(__func__, &peer->lock);
+}
+
+static enum gbox_hello_retry_action gbox_get_reader_hello_action(struct s_client *cli)
 {
 	if(!cli || cli->kill || !cli->init_done || !cli->reader || !cli->reader->enable || cli->reader->typ != R_GBOX || !cli->gbox || cli->pfd <= 0)
 	{
-		return 0;
+		return GBOX_RETRY_NONE;
 	}
 	struct gbox_peer *peer = cli->gbox;
+	uint8_t requested, initialized;
+	int8_t online;
+	struct s_client *my_user;
+	time_t last_hello;
+	uint8_t ipv6_fallback_tried;
 	SAFE_MUTEX_LOCK(&local_gbox_init_lock);
-	int8_t pending = initial_hello_requested && !peer->initialized;
+	requested = initial_hello_requested;
+	initialized = peer->initialized;
+	online = peer->online;
+	my_user = peer->my_user;
+	last_hello = peer->last_hello;
+	ipv6_fallback_tried = peer->ipv6_fallback_tried;
 	SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
-	if(!pending) { return 0; }
-	struct timeb now;
-	cs_ftime(&now);
-	return comp_timeb(&now, &cli->reader->tcp_block_connect_till) >= 0;
+
+	if(!requested)
+		{ return GBOX_RETRY_NONE; }
+
+	bool ipv4force = false;
+	bool ipv6_avail = false;
+	bool cur_ip_is_v6 = false;
+#ifdef IPV6SUPPORT
+	ipv4force = (cli->reader->ipv4force != 0);
+	ipv6_avail = cs_ipv6_available();
+	if(initialized && !online && !my_user && !ipv4force && ipv6_avail && !ipv6_fallback_tried)
+	{
+		IN_ADDR_T cur_ip = gbox_get_peer_ip(cli);
+		cur_ip_is_v6 = IP_ISSET(cur_ip) && !IN6_IS_ADDR_V4MAPPED(&cur_ip) && !IN6_IS_ADDR_V4COMPAT(&cur_ip);
+	}
+#endif
+	int64_t elapsed = llabs((int64_t)time(NULL) - (int64_t)last_hello);
+	int64_t reconnect = cfg.gbox_reconnect ? (int64_t)cfg.gbox_reconnect : DEFAULT_GBOX_RECONNECT;
+	return gbox_eval_hello_retry(initialized != 0, online != 0, my_user != NULL,
+		check_peer_ignored(cli->gbox_peer_id) != 0, ipv4force, ipv6_avail,
+		cur_ip_is_v6, ipv6_fallback_tried != 0, elapsed, reconnect);
+}
+
+int8_t gbox_reader_hello_pending(struct s_client *cli)
+{
+	enum gbox_hello_retry_action action = gbox_get_reader_hello_action(cli);
+	if(action == GBOX_RETRY_NONE)
+		{ return 0; }
+	if(action == GBOX_RETRY_INIT)
+	{
+		struct timeb now;
+		cs_ftime(&now);
+		return comp_timeb(&now, &cli->reader->tcp_block_connect_till) >= 0;
+	}
+	return 1;
 }
 
 void gbox_send_reader_hello(struct s_client *cli)
 {
 	// This job runs after reader_init(), on the reader's own worker.
-	if(!gbox_reader_hello_pending(cli)) { return; }
+	enum gbox_hello_retry_action action = gbox_get_reader_hello_action(cli);
+	if(action == GBOX_RETRY_NONE) { return; }
 	struct s_reader *rdr = cli->reader;
 	struct gbox_peer *peer = cli->gbox;
-	if(!hostResolve(rdr))
+
+	if(action == GBOX_RETRY_INIT)
 	{
-		block_connect(rdr);
+		struct timeb now;
+		cs_ftime(&now);
+		if(comp_timeb(&now, &rdr->tcp_block_connect_till) < 0)
+			{ return; }
+
+		IN_ADDR_T prev_ip;
+		uint8_t prefer_ipv4;
+		uint32_t gen;
+		SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+		IP_ASSIGN(prev_ip, cli->ip);
+		prefer_ipv4 = peer->prefer_ipv4;
+		gen = peer->addr_gen;
+		SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+
+		IN_ADDR_T peer_ip = get_null_ip();
+		if(!gbox_resolve_peer_ip(rdr, prefer_ipv4, &prev_ip, &peer_ip, true))
+		{
+			block_connect(rdr);
+			return;
+		}
+		struct SOCKADDR dst_sa;
+		socklen_t dst_sa_len = cs_sockaddr(&dst_sa, &peer_ip, (uint16_t)rdr->r_port);
+		if(!dst_sa_len)
+		{
+			cs_log("cannot build destination address for %s (%s:%d): %s",
+				rdr->label, cs_inet_ntoa(peer_ip), rdr->r_port, strerror(errno));
+			block_connect(rdr);
+			return;
+		}
+		if(!IP_EQUAL(peer_ip, prev_ip))
+		{
+			cs_log("%s: resolved ip=%s", rdr->device, cs_inet_ntoa(peer_ip));
+		}
+		SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+		if(peer->addr_gen == gen)
+		{
+			IP_ASSIGN(cli->ip, peer_ip);
+			cli->udp_sa = dst_sa;
+			cli->udp_sa_len = dst_sa_len;
+			peer->addr_gen++;
+		}
+		SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+
+		clear_block_delay(rdr);
+		if(gbox_get_reader_hello_action(cli) != GBOX_RETRY_INIT) { return; }
+		cs_log("proxy %s (fd=%d, peer id=%04X, my id=%04X, my hostname=%s, peer's listen port=%d)",
+			rdr->device, cli->udp_fd, peer->gbox.id, local_gbox.id, cfg.gbox_hostname, rdr->r_port);
+
+		pthread_once(&local_gbox_cards_once, gbox_init_local_cards);
+		start_gbx_ticker();
+		cs_writelock(__func__, &peer->lock);
+		SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+		peer->initialized = 1;
+		peer->last_hello = time(NULL);
+		SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
+		gbox_send_hello(cli, GBOX_STAT_HELLOL);
+		cs_writeunlock(__func__, &peer->lock);
 		return;
 	}
-	clear_block_delay(rdr);
-	if(!gbox_reader_hello_pending(cli)) { return; }
-	SIN_GET_FAMILY(cli->udp_sa) = AF_INET;
-	SIN_GET_PORT(cli->udp_sa) = htons((uint16_t)rdr->r_port);
-	cs_log("proxy %s (fd=%d, peer id=%04X, my id=%04X, my hostname=%s, peer's listen port=%d)",
-		rdr->device, cli->udp_fd, peer->gbox.id, local_gbox.id, cfg.gbox_hostname, rdr->r_port);
 
-	pthread_once(&local_gbox_cards_once, gbox_init_local_cards);
-	cs_writelock(__func__, &peer->lock);
+#ifdef IPV6SUPPORT
+	if(action == GBOX_RETRY_IPV6_FALLBACK)
+	{
+		// Fast IPv6 -> IPv4 fallback for dual-stack hosts whose peer only answers on IPv4.
+		SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+		peer->ipv6_fallback_tried = 1;
+		SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
+
+		uint32_t gen;
+		SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+		gen = peer->addr_gen;
+		SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+
+		IN_ADDR_T v4_ip = get_null_ip();
+		if(!gbox_resolve_family(rdr->device, AF_INET, NULL, &v4_ip, NULL))
+			{ return; }
+		struct SOCKADDR dst_sa;
+		socklen_t dst_sa_len = cs_sockaddr(&dst_sa, &v4_ip, (uint16_t)rdr->r_port);
+		if(!dst_sa_len)
+			{ return; }
+
+		cs_writelock(__func__, &peer->lock);
+		SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+		bool still_offline = !peer->online && !peer->my_user;
+		if(still_offline)
+			{ peer->last_hello = time(NULL); }
+		SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
+		if(still_offline)
+		{
+			bool switched = false;
+			SAFE_MUTEX_LOCK(&gbox_peer_addr_lock);
+			if(peer->addr_gen == gen)
+			{
+				IP_ASSIGN(cli->ip, v4_ip);
+				cli->udp_sa = dst_sa;
+				cli->udp_sa_len = dst_sa_len;
+				peer->prefer_ipv4 = 1;
+				peer->dest_confirmed = 0;
+				peer->unanswered_hellos = 0;
+				peer->addr_gen++;
+				switched = true;
+			}
+			SAFE_MUTEX_UNLOCK(&gbox_peer_addr_lock);
+			if(switched)
+			{
+				cs_log("no reply from %s over IPv6, trying IPv4 %s", rdr->label, cs_inet_ntoa(v4_ip));
+				gbox_send_hello(cli, GBOX_STAT_HELLOL);
+			}
+		}
+		cs_writeunlock(__func__, &peer->lock);
+		return;
+	}
+#endif
+
+	// Periodic offline HelloL retry while no inbound peer client exists yet.
 	SAFE_MUTEX_LOCK(&local_gbox_init_lock);
-	peer->initialized = 1;
+	peer->last_hello = time(NULL);
 	SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
-	gbox_send_hello(cli, GBOX_STAT_HELLOL);
-	cs_writeunlock(__func__, &peer->lock);
+	gbox_retry_offline_hello(cli, true);
 }
 
 void gbox_send_init_hello(void)
@@ -2555,11 +3414,10 @@ static void gbox_peer_idle (struct s_client *cl)
 {
 	uint32_t ptime_elapsed, etime_elapsed;
 	struct s_client *proxy = get_gbox_proxy(cl->gbox_peer_id);
-	struct gbox_peer *peer;
-	peer = proxy->gbox;
 
 	if (proxy && proxy->gbox)
 	{
+		struct gbox_peer *peer = proxy->gbox;
 		etime_elapsed = llabs(cl->lastecm - time(NULL));
 
 		if (llabs(proxy->last - time(NULL)) > etime_elapsed)
@@ -2578,9 +3436,10 @@ static void gbox_peer_idle (struct s_client *cl)
 
 			if (peer->online)
 			{
+				IN_ADDR_T proxy_ip = gbox_get_peer_ip(proxy);
 				disable_remm(cl);
 				cs_log("Lost connection to: %s %s - taking peer %04X %s offline",
-					proxy->reader->device, cs_inet_ntoa(proxy->ip), cl->gbox_peer_id, username(cl));
+					proxy->reader->device, cs_inet_ntoa(proxy_ip), cl->gbox_peer_id, username(cl));
 
 				cs_log_dbg(D_READER, "time since last proxy activity: %d sec > %d => lost connection - taking peer %04X - %s offline",
 					ptime_elapsed, cfg.gbox_reconnect *2, cl->gbox_peer_id, username(cl));
@@ -2593,19 +3452,22 @@ static void gbox_peer_idle (struct s_client *cl)
 			cs_writeunlock(__func__, &peer->lock);
 		}
 
-		if (etime_elapsed > cfg.gbox_reconnect && cl->gbox_peer_id != NO_GBOX_ID)
+		if (etime_elapsed > cfg.gbox_reconnect && cl->gbox_peer_id != NO_GBOX_ID &&
+			proxy->reader && proxy->reader->enable && !check_peer_ignored(cl->gbox_peer_id))
 		{
-			cs_writelock(__func__, &peer->lock);
+			SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+			bool is_online = (peer->online != 0);
+			SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
 
-			if (!(check_peer_ignored(cl->gbox_peer_id)))
+			if (!is_online)
 			{
-				if (!peer->online && ptime_elapsed < cfg.gbox_reconnect *3)
-				{
-					cs_log_dbg(D_READER, "%04X - %s -> offline - time since last ecm / proxy_act: %d sec / %d sec => trigger HELLOL",
+				cs_log_dbg(D_READER, "%04X - %s -> offline - time since last ecm / proxy_act: %d sec / %d sec => trigger HELLOL",
 					cl->gbox_peer_id, username(cl), etime_elapsed, ptime_elapsed);
-					gbox_send_hello(proxy, GBOX_STAT_HELLOL);
-				}
-
+				gbox_retry_offline_hello(proxy, false);
+			}
+			else
+			{
+				cs_writelock(__func__, &peer->lock);
 				if (peer->online)
 				{
 					cs_log_dbg(D_READER, "%04X - %s -> online - time since last ecm /proxy activity: %d sec / %d sec => trigger keepalive HELLOS",
@@ -2613,8 +3475,8 @@ static void gbox_peer_idle (struct s_client *cl)
 
 					gbox_send_hello(proxy, GBOX_STAT_HELLOS);
 				}
+				cs_writeunlock(__func__, &peer->lock);
 			}
-			cs_writeunlock(__func__, &peer->lock);
 		}
 	}
 	cl->last = time((time_t *)0);
@@ -2674,7 +3536,7 @@ void gbox_send_good_night(void)
 
 void gbox_send_goodbye(struct s_client *cli) // indication that requested ECM failed
 {
-	if (local_gbox.minor_version != 0x2A)
+	if (cfg.gbox_my_vers != 0x2A)
 	{
 		uint8_t outbuf[15];
 		struct gbox_peer *peer = cli->gbox;
@@ -2690,24 +3552,41 @@ void gbox_send_goodbye(struct s_client *cli) // indication that requested ECM fa
 
 static void delayed_crd_update(void)
 {
+	uint16_t due_ids[64];
+	size_t due_count = 0;
 	struct s_client *cli;
-	cs_readlock(__func__, &clientlist_lock);
+	time_t now = time(NULL);
 
-	for (cli = first_client; cli; cli = cli->next)
+	cs_readlock(__func__, &clientlist_lock);
+	for (cli = first_client; cli && due_count < ARRAY_SIZE(due_ids); cli = cli->next)
 	{
 		if(cli->gbox && cli->typ == 'p' && !check_peer_ignored(cli->gbox_peer_id))
 		{
-			uint32_t timediff = llabs(cli->last - time(NULL));
+			uint32_t timediff = llabs(cli->last - now);
 			struct gbox_peer *peer = cli->gbox;
 			if(peer->online && peer->authstat == 1 && timediff > 3)
 			{
-				peer->authstat = 2;
-				//cs_log("<- send %d sec delayed HelloS to %04X", timediff, cli->gbox_peer_id);
-				gbox_send_hello(cli, GBOX_STAT_HELLOS);
+				due_ids[due_count++] = cli->gbox_peer_id;
 			}
 		}
 	}
 	cs_readunlock(__func__, &clientlist_lock);
+
+	size_t i;
+	for(i = 0; i < due_count; i++)
+	{
+		struct s_client *proxy = get_gbox_proxy(due_ids[i]);
+		if(!proxy || !proxy->gbox)
+			{ continue; }
+		struct gbox_peer *peer = proxy->gbox;
+		cs_writelock(__func__, &peer->lock);
+		if(peer->online && peer->authstat == 1)
+		{
+			peer->authstat = 2;
+			gbox_send_hello(proxy, GBOX_STAT_HELLOS);
+		}
+		cs_writeunlock(__func__, &peer->lock);
+	}
 	return;
 }
 
@@ -2715,23 +3594,23 @@ static pthread_t gbx_tick_thread;
 static int32_t gbx_tick_active = 0;
 static pthread_cond_t gbx_tick_sleep_cond;
 static pthread_mutex_t gbx_tick_sleep_cond_mutex;
-static pthread_mutex_t gbx_tick_mutex;
+static pthread_mutex_t gbx_tick_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t gbx_tick_cond_once = PTHREAD_ONCE_INIT;
+
+static void gbx_tick_cond_init_once(void)
+{
+	cs_pthread_cond_init(__func__, &gbx_tick_sleep_cond_mutex, &gbx_tick_sleep_cond);
+}
 
 static void gbx_tick_mutex_init(void)
 {
-	static int8_t mutex_init = 0;
-	if(!mutex_init)
-	{
-		SAFE_MUTEX_INIT(&gbx_tick_mutex, NULL);
-		cs_pthread_cond_init(__func__, &gbx_tick_sleep_cond_mutex, &gbx_tick_sleep_cond);
-		mutex_init = 1;
-	}
+	pthread_once(&gbx_tick_cond_once, gbx_tick_cond_init_once);
 }
 
 static void gbx_ticker(void)
 {
-	char *fext= FILE_GSMS_TXT;
-	char *fname = get_gbox_tmp_fname(fext);
+	char fname[128];
+	gbox_build_tmp_fname(fname, sizeof(fname), FILE_GSMS_TXT);
 
 	while(gbx_tick_active)
 	{
@@ -2742,15 +3621,9 @@ static void gbx_ticker(void)
 
 		startup++;
 
-		if(startup < GBOX_START_TIME)
-			{
-				delayed_crd_update();
-			}
-		else if(startup == GBOX_START_TIME -10)
-			{
-				gbox_add_local_cards();
-			}
-		else if(startup % STATS_WRITE_TIME == 0)
+		delayed_crd_update();
+
+		if(startup % STATS_WRITE_TIME == 0)
 			{
 				gbox_write_stats();
 			}
@@ -2808,6 +3681,22 @@ void stop_gbx_ticker(void)
 	SAFE_MUTEX_UNLOCK(&gbx_tick_mutex);
 }
 
+static void gbox_client_cleanup(struct s_client *cl)
+{
+	if(!cl || cl->typ != 'c' || cl->gbox_peer_id == NO_GBOX_ID)
+		{ return; }
+
+	struct s_client *proxy = get_gbox_proxy(cl->gbox_peer_id);
+	if(proxy && proxy->gbox)
+	{
+		struct gbox_peer *peer = proxy->gbox;
+		SAFE_MUTEX_LOCK(&local_gbox_init_lock);
+		if(peer->my_user == cl)
+			{ peer->my_user = NULL; }
+		SAFE_MUTEX_UNLOCK(&local_gbox_init_lock);
+	}
+}
+
 void module_gbox(struct s_module *ph)
 {
 	int32_t i;
@@ -2836,5 +3725,6 @@ void module_gbox(struct s_module *ph)
 	ph->c_send_ecm = gbox_send_ecm;
 	ph->c_send_emm = gbox_send_remm_data;
 	ph->s_peer_idle = gbox_peer_idle;
+	ph->cleanup = gbox_client_cleanup;
 }
 #endif

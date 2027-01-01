@@ -756,7 +756,7 @@ DESCRIPTIONS
 	  set gbox version in hexadecimal low byte, default:2A
 
        my_cpu_api = byte
-	  set gbox CPU and API byte in hexadecimal, default:40
+	  set gbox CPU and API byte in hexadecimal, default:61
 
        gbox_reconnect = time
 	  send message to peers in seconds, default:180, min:60, max:300

@@ -22,6 +22,11 @@
 #define MAX_GBOX_CARDS            1024 // send max. 1024 cards to peer
 #define LOCAL_GBOX_MAJOR_VERSION  0x02
 #define GBOX_START_TIME             30
+#define GBOX_IPV6_FALLBACK_TIME     10
+#define GBOX_IPCHANGE_RECONNECT_MIN 10
+#define GBOX_VERIFIED_SRC_TTL       60
+#define GBOX_DNS_ERR_TTL             5
+#define GBOX_DEST_UNCONFIRMED_HELLOS 2
 
 #define MSG_ECM       0x445C
 #define MSG_CW        0x4844
@@ -143,6 +148,16 @@ struct gbox_peer
 {
 	struct gbox_data gbox;
 	uint8_t initialized; // Protected by local_gbox_init_lock.
+	uint8_t prefer_ipv4; // Protected by gbox_peer_addr_lock.
+	uint8_t dest_confirmed; // Protected by gbox_peer_addr_lock.
+	uint8_t unanswered_hellos; // Protected by gbox_peer_addr_lock.
+	uint32_t addr_gen; // Protected by gbox_peer_addr_lock.
+	IN_ADDR_T verified_src_ip; // Protected by gbox_peer_addr_lock.
+	time_t verified_src_time; // Protected by gbox_peer_addr_lock.
+	time_t last_dns_err_time; // Protected by gbox_peer_addr_lock.
+	uint8_t ipv6_fallback_tried; // Protected by local_gbox_init_lock.
+	time_t last_hello; // Protected by local_gbox_init_lock.
+	time_t last_ipchange_reconnect; // Protected by local_gbox_init_lock.
 	uint8_t *hostname;
 	uint8_t checkcode[7];
 	int8_t online;
@@ -168,6 +183,29 @@ struct gbox_ecm_request_ext
 	uint8_t gbox_routing_info[GBOX_MAXHOPS];
 };
 
+enum gbox_dns_match
+{
+	GBOX_DNS_MATCH = 0,
+	GBOX_DNS_NO_MATCH,
+	GBOX_DNS_ERROR
+};
+
+enum gbox_ip_action
+{
+	GBOX_IP_ACCEPT_KEEP = 0,
+	GBOX_IP_ACCEPT_ADOPT,
+	GBOX_IP_RECONNECT,
+	GBOX_IP_DROP_THROTTLED
+};
+
+enum gbox_hello_retry_action
+{
+	GBOX_RETRY_NONE = 0,
+	GBOX_RETRY_INIT,
+	GBOX_RETRY_IPV6_FALLBACK,
+	GBOX_RETRY_PERIODIC
+};
+
 void handle_attack(struct s_client *cli, uint8_t txt_id, uint16_t rcvd_id);
 char *get_gbox_tmp_fname(char *fext);
 uint16_t gbox_get_local_gbox_id(void);
@@ -175,6 +213,11 @@ uint16_t gbox_convert_password_to_id(uint32_t password);
 uint8_t get_peer_onl_status(uint16_t peer_id);
 int8_t check_peer_ignored(uint16_t peer_id);
 uint32_t gbox_get_local_gbox_password(void);
+bool gbox_is_ipv6_fallback_errno(int err);
+bool gbox_dest_is_confirmed(bool dest_confirmed, uint8_t unanswered_hellos);
+bool gbox_pick_addr(const IN_ADDR_T *addrs, size_t count, int family, const IN_ADDR_T *preferred_ip, IN_ADDR_T *out_ip);
+enum gbox_ip_action gbox_eval_incoming_ip(enum gbox_dns_match incoming_match, bool incoming_is_v4, enum gbox_dns_match proxy_match, bool peer_online, bool dest_confirmed, bool is_reply, bool incoming_was_verified, bool ipv4force, time_t now, time_t last_ipchange_reconnect);
+enum gbox_hello_retry_action gbox_eval_hello_retry(bool initialized, bool online, bool has_user, bool ignored, bool ipv4force, bool ipv6_avail, bool cur_ip_is_v6, bool ipv6_fallback_tried, int64_t elapsed, int64_t reconnect_interval);
 void gbox_send(struct s_client *cli, uint8_t *buf, int32_t l);
 int8_t gbox_message_header(uint8_t *buf, uint16_t cmd, uint32_t peer_password, uint32_t local_password);
 void gbox_free_cards_pending(ECM_REQUEST *er);
@@ -182,6 +225,7 @@ void gbox_send_good_night(void);
 void gbox_send_goodbye(struct s_client *cli);
 void restart_gbox_peer(char *rdrlabel, uint8_t all, uint16_t gbox_id);
 void write_msg_info(struct s_client *cli, uint8_t msg_id, uint8_t txt_id, uint16_t misc);
+void gbox_write_version(void);
 extern void gbx_local_card_stat(uint8_t crdstat, uint16_t caid);
 extern void gbox_send_init_hello(void);
 int8_t gbox_reader_hello_pending(struct s_client *cli);

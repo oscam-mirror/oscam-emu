@@ -1159,6 +1159,7 @@ static void gbox_password_fn(const char *token, char *value, void *UNUSED(settin
 		else
 		{
 			cfg.gbox_password = 0;
+			return;
 		}
 	}
 	if (cfg.gbox_password != 0)
@@ -1295,19 +1296,25 @@ static void gbox_my_vers_fn(const char *token, char *value, void *UNUSED(setting
 {
 	if(value)
 	{
-		const char *s;
-		s = value;
+		const char *s = value;
 		int32_t len = cs_strlen(value);
 
-		if ((s[strspn(s, "0123456789abcdefABCDEF")] != 0) || (len == 0) || (len > 2))
+		if((s[strspn(s, "0123456789abcdefABCDEF")] != 0) || (len == 0) || (len > 2))
 		{
+			if(len > 0)
+			{
+				fprintf(stderr, "WARNING: Invalid value '%s' for '%s' (valid: 1-2 hex digits), using %02X\n",
+						value, token, GBOX_MY_VERS_DEF);
+				cs_log("WARNING: Invalid value '%s' for '%s' (valid: 1-2 hex digits), using %02X",
+						value, token, GBOX_MY_VERS_DEF);
+			}
 			cfg.gbox_my_vers = GBOX_MY_VERS_DEF;
 		}
 		else
 		{
 			cfg.gbox_my_vers = a2i(value, 1);
-			return;
 		}
+		return;
 	}
 
 	if(cfg.gbox_my_vers != GBOX_MY_VERS_DEF)
@@ -1324,19 +1331,25 @@ static void gbox_my_cpu_api_fn(const char *token, char *value, void *UNUSED(sett
 {
 	if(value)
 	{
-		const char *s;
-		s = value;
+		const char *s = value;
 		int32_t len = cs_strlen(value);
 
-		if ((s[strspn(s, "0123456789abcdefABCDEF")] != 0) || (len == 0) || (len > 2))
+		if((s[strspn(s, "0123456789abcdefABCDEF")] != 0) || (len == 0) || (len > 2))
 		{
+			if(len > 0)
+			{
+				fprintf(stderr, "WARNING: Invalid value '%s' for '%s' (valid: 1-2 hex digits), using %02X\n",
+						value, token, GBOX_MY_CPU_API_DEF);
+				cs_log("WARNING: Invalid value '%s' for '%s' (valid: 1-2 hex digits), using %02X",
+						value, token, GBOX_MY_CPU_API_DEF);
+			}
 			cfg.gbox_my_cpu_api = GBOX_MY_CPU_API_DEF;
 		}
 		else
 		{
-			cfg.gbox_my_cpu_api = a2i(value,1);
-			return;
+			cfg.gbox_my_cpu_api = a2i(value, 1);
 		}
+		return;
 	}
 
 	if(cfg.gbox_my_cpu_api != GBOX_MY_CPU_API_DEF)

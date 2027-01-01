@@ -50,13 +50,17 @@
 #include "cscrypt/rc6.h"
 #include "cscrypt/bn.h"
 #include "oscam-aes.h"
+#include "oscam-net.h"
+#ifdef MODULE_GBOX
+#include "module-gbox.h"
+#include "module-gbox-helper.h"
+#endif
 #ifdef WITH_CARDREADER
 #include "reader-common.h"
 #include "csctapi/icc_async.h"
 #include "readers.h"
 #endif
 #ifdef WEBIF
-#include "oscam-net.h"
 #include "module-webif-lib.h"
 #include "module-webif-tpl.h"
 #endif
@@ -4405,6 +4409,535 @@ static int run_porttab_parser_tests(void)
 	return failures;
 }
 
+#ifdef MODULE_GBOX
+static int run_gbox_config_tests(void)
+{
+	int failures = 0;
+
+	uint8_t saved_full_cfg = cfg.http_full_cfg;
+	uint8_t saved_my_vers = cfg.gbox_my_vers;
+	uint8_t saved_my_cpu_api = cfg.gbox_my_cpu_api;
+	uint32_t saved_password = cfg.gbox_password;
+	char sec[] = "gbox";
+
+	/*
+	 * Regression: with http_full_cfg=1, invalid or empty values for
+	 * my_vers / my_cpu_api previously lacked `return;` and fell through
+	 * into fprintf_conf(NULL, ...), causing a NULL FILE* SIGSEGV.
+	 */
+	cfg.http_full_cfg = 1;
+
+	/* Valid my_vers values (1 and 2 hex digits, mixed case) */
+	{
+		char v_25[] = "25";
+		char v_a[] = "a";
+		char v_ff[] = "Ff";
+		config_set(sec, "my_vers", v_25);
+		if(cfg.gbox_my_vers != 0x25)
+		{
+			test_failf("gbox my_vers='25': got 0x%02X, expected 0x25", cfg.gbox_my_vers);
+			failures++;
+		}
+		config_set(sec, "my_vers", v_a);
+		if(cfg.gbox_my_vers != 0x0A)
+		{
+			test_failf("gbox my_vers='a': got 0x%02X, expected 0x0A", cfg.gbox_my_vers);
+			failures++;
+		}
+		config_set(sec, "my_vers", v_ff);
+		if(cfg.gbox_my_vers != 0xFF)
+		{
+			test_failf("gbox my_vers='Ff': got 0x%02X, expected 0xFF", cfg.gbox_my_vers);
+			failures++;
+		}
+	}
+
+	/* Invalid / empty my_vers values must fall back to default without crashing */
+	{
+		const char *bad_vals[] = { "", "02.2A 811.XXDD", "123", "ZZ" };
+		size_t i;
+		for(i = 0; i < ARRAY_SIZE(bad_vals); i++)
+		{
+			char buf[32];
+			cs_strncpy(buf, bad_vals[i], sizeof(buf));
+			cfg.gbox_my_vers = 0x11;
+			config_set(sec, "my_vers", buf);
+			if(cfg.gbox_my_vers != GBOX_MY_VERS_DEF)
+			{
+				test_failf("gbox my_vers='%s': got 0x%02X, expected default 0x%02X",
+					bad_vals[i], cfg.gbox_my_vers, GBOX_MY_VERS_DEF);
+				failures++;
+			}
+		}
+	}
+
+	/* Valid and invalid my_cpu_api values with http_full_cfg=1 */
+	{
+		char c_40[] = "40";
+		char c_5[] = "5";
+		config_set(sec, "my_cpu_api", c_40);
+		if(cfg.gbox_my_cpu_api != 0x40)
+		{
+			test_failf("gbox my_cpu_api='40': got 0x%02X, expected 0x40", cfg.gbox_my_cpu_api);
+			failures++;
+		}
+		config_set(sec, "my_cpu_api", c_5);
+		if(cfg.gbox_my_cpu_api != 0x05)
+		{
+			test_failf("gbox my_cpu_api='5': got 0x%02X, expected 0x05", cfg.gbox_my_cpu_api);
+			failures++;
+		}
+
+		const char *bad_vals[] = { "", "400", "GG" };
+		size_t i;
+		for(i = 0; i < ARRAY_SIZE(bad_vals); i++)
+		{
+			char buf[16];
+			cs_strncpy(buf, bad_vals[i], sizeof(buf));
+			cfg.gbox_my_cpu_api = 0x11;
+			config_set(sec, "my_cpu_api", buf);
+			if(cfg.gbox_my_cpu_api != GBOX_MY_CPU_API_DEF)
+			{
+				test_failf("gbox my_cpu_api='%s': got 0x%02X, expected default 0x%02X",
+					bad_vals[i], cfg.gbox_my_cpu_api, GBOX_MY_CPU_API_DEF);
+				failures++;
+			}
+		}
+	}
+
+	/* my_password valid, empty, and invalid with http_full_cfg=1 */
+	{
+		char p_ok[] = "1234ABCD";
+		char p_empty[] = "";
+		char p_bad[] = "nothex!";
+		config_set(sec, "my_password", p_ok);
+		if(cfg.gbox_password != 0x1234ABCD)
+		{
+			test_failf("gbox my_password='1234ABCD': got 0x%08X", cfg.gbox_password);
+			failures++;
+		}
+		config_set(sec, "my_password", p_empty);
+		if(cfg.gbox_password != 0)
+		{
+			test_failf("gbox my_password='': got 0x%08X, expected 0", cfg.gbox_password);
+			failures++;
+		}
+		cfg.gbox_password = 0x1234ABCD;
+		config_set(sec, "my_password", p_bad);
+		if(cfg.gbox_password != 0)
+		{
+			test_failf("gbox my_password='nothex!': got 0x%08X, expected 0", cfg.gbox_password);
+			failures++;
+		}
+	}
+
+	cfg.http_full_cfg = saved_full_cfg;
+	cfg.gbox_my_vers = saved_my_vers;
+	cfg.gbox_my_cpu_api = saved_my_cpu_api;
+	cfg.gbox_password = saved_password;
+
+	return failures;
+}
+
+static int run_gbox_decompress_tests(void)
+{
+	int failures = 0;
+
+	/* gbox_decompress() 64-bit lzo_uint safety & output buffer bounds */
+	uint8_t buf[256];
+	uint8_t orig[128];
+	size_t i;
+	memset(buf, 0, sizeof(buf));
+	memset(orig, 0, sizeof(orig));
+	for(i = 0; i < 12; i++)
+		{ orig[i] = (uint8_t)(0xA0 + i); }
+	memcpy(buf, orig, sizeof(orig));
+
+	int32_t packed_len = (int32_t)sizeof(orig);
+	gbox_compress(buf, packed_len, &packed_len);
+
+	/* Reject decompression when packed_len <= max_len < unpacked_len (exercises LZO output bound) */
+	if(packed_len >= 64)
+	{
+		test_failf("gbox_compress compressible payload unexpectedly packed to %d bytes", packed_len);
+		failures++;
+	}
+	else
+	{
+		uint8_t small_buf[256];
+		memcpy(small_buf, buf, sizeof(small_buf));
+		int32_t small_len = packed_len;
+		if(gbox_decompress(small_buf, &small_len, 64) == 0)
+		{
+			test_failf("gbox_decompress accepted 128-byte payload into max_len=64");
+			failures++;
+		}
+	}
+
+	/* Valid round-trip */
+	int32_t unpacked_len = packed_len;
+	if(gbox_decompress(buf, &unpacked_len, (int32_t)sizeof(buf)) != 0 ||
+	   unpacked_len != (int32_t)sizeof(orig) || memcmp(buf, orig, sizeof(orig)) != 0)
+	{
+		test_failf("gbox_decompress round-trip failed (len=%d)", unpacked_len);
+		failures++;
+	}
+
+	/* Reject invalid length < 12 and packed_len > max_len */
+	int32_t short_len = 8;
+	if(gbox_decompress(buf, &short_len, (int32_t)sizeof(buf)) == 0)
+	{
+		test_failf("gbox_decompress accepted length < 12");
+		failures++;
+	}
+	int32_t over_len = 100;
+	if(gbox_decompress(buf, &over_len, 64) == 0)
+	{
+		test_failf("gbox_decompress accepted input length > max_len");
+		failures++;
+	}
+
+	return failures;
+}
+
+static int run_gbox_network_policy_tests(void)
+{
+	int failures = 0;
+
+	/* 1. Fallback errno classification */
+	{
+		const int fallback_errs[] = { ENETUNREACH, EHOSTUNREACH, EADDRNOTAVAIL, EAFNOSUPPORT, EACCES, EINVAL, ENETDOWN };
+		const int non_fallback_errs[] = { 0, EAGAIN, ENOBUFS, EMSGSIZE };
+		size_t i;
+		for(i = 0; i < ARRAY_SIZE(fallback_errs); i++)
+		{
+			if(!gbox_is_ipv6_fallback_errno(fallback_errs[i]))
+			{
+				test_failf("gbox_is_ipv6_fallback_errno(%d) expected true", fallback_errs[i]);
+				failures++;
+			}
+		}
+		for(i = 0; i < ARRAY_SIZE(non_fallback_errs); i++)
+		{
+			if(gbox_is_ipv6_fallback_errno(non_fallback_errs[i]))
+			{
+				test_failf("gbox_is_ipv6_fallback_errno(%d) expected false", non_fallback_errs[i]);
+				failures++;
+			}
+		}
+	}
+
+	/* 2. Address-list selection (family preference & sticky preferred_ip) */
+	{
+		IN_ADDR_T v4a, v4b, out;
+		cs_inet_addr("192.0.2.10", &v4a);
+		cs_inet_addr("192.0.2.20", &v4b);
+
+		if(gbox_pick_addr(NULL, 0, AF_INET, NULL, &out))
+		{
+			test_failf("gbox_pick_addr(empty) unexpectedly succeeded");
+			failures++;
+		}
+
+		IN_ADDR_T list_v4[2] = { v4a, v4b };
+		if(!gbox_pick_addr(list_v4, 2, AF_INET, NULL, &out) || !IP_EQUAL(out, v4a))
+		{
+			test_failf("gbox_pick_addr(AF_INET) did not pick first IPv4");
+			failures++;
+		}
+		if(!gbox_pick_addr(list_v4, 2, AF_INET, &v4b, &out) || !IP_EQUAL(out, v4b))
+		{
+			test_failf("gbox_pick_addr(AF_INET, preferred=v4b) did not keep preferred IP");
+			failures++;
+		}
+#ifdef IPV6SUPPORT
+		IN_ADDR_T v6a, v6b;
+		cs_inet_addr("2001:db8::10", &v6a);
+		cs_inet_addr("2001:db8::20", &v6b);
+		IN_ADDR_T dual[4] = { v4a, v6a, v4b, v6b };
+
+		/* AF_UNSPEC prefers IPv6 over earlier IPv4 when no preferred IP matches */
+		if(!gbox_pick_addr(dual, 4, AF_UNSPEC, NULL, &out) || !IP_EQUAL(out, v6a))
+		{
+			test_failf("gbox_pick_addr(AF_UNSPEC, dual) did not prefer IPv6");
+			failures++;
+		}
+		/* AF_INET filters out IPv6 */
+		if(!gbox_pick_addr(dual, 4, AF_INET, &v6a, &out) || !IP_EQUAL(out, v4a))
+		{
+			test_failf("gbox_pick_addr(AF_INET, dual) did not select IPv4");
+			failures++;
+		}
+		/* AF_INET6 filters out IPv4 and honors sticky IPv6 */
+		if(!gbox_pick_addr(dual, 4, AF_INET6, &v6b, &out) || !IP_EQUAL(out, v6b))
+		{
+			test_failf("gbox_pick_addr(AF_INET6, dual, preferred=v6b) failed");
+			failures++;
+		}
+		/* AF_INET6 returns false when only IPv4 exists */
+		if(gbox_pick_addr(list_v4, 2, AF_INET6, NULL, &out))
+		{
+			test_failf("gbox_pick_addr(AF_INET6, v4-only) unexpectedly succeeded");
+			failures++;
+		}
+#endif
+	}
+
+	/* 3. Incoming IP verification, dual-stack handling, DNS errors, ipv4force, and reconnect throttling */
+	{
+		enum gbox_ip_action act;
+
+		/* ipv4force=1 + verified IPv6 source -> accept without redirecting outbound or reconnecting */
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, false, GBOX_DNS_MATCH, false, false, false, false, true, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_KEEP)
+		{
+			test_failf("ipv4force + verified IPv6 source: got %d, expected ACCEPT_KEEP", act);
+			failures++;
+		}
+
+		/* Online dual-stack peer with confirmed dest switching family -> keep online & dest */
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, false, GBOX_DNS_MATCH, true,
+			gbox_dest_is_confirmed(true, 0), false, false, false, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_KEEP)
+		{
+			test_failf("online confirmed dest dual-stack switch: got %d, expected ACCEPT_KEEP", act);
+			failures++;
+		}
+
+		/* Previously confirmed dest stays confirmed after 1 unanswered hello, expires after 2 */
+		if(!gbox_dest_is_confirmed(true, 1))
+		{
+			test_failf("gbox_dest_is_confirmed(true, 1) expected true");
+			failures++;
+		}
+		if(gbox_dest_is_confirmed(true, GBOX_DEST_UNCONFIRMED_HELLOS))
+		{
+			test_failf("gbox_dest_is_confirmed(true, %d) expected false", GBOX_DEST_UNCONFIRMED_HELLOS);
+			failures++;
+		}
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, true, GBOX_DNS_MATCH, true,
+			gbox_dest_is_confirmed(true, GBOX_DEST_UNCONFIRMED_HELLOS), false, true, false, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_ADOPT)
+		{
+			test_failf("expired confirmed dest + verified HelloL from other family: got %d, expected ACCEPT_ADOPT", act);
+			failures++;
+		}
+
+		/* Offline/unconfirmed valid IPv4 dest receiving a reply (HelloR/HelloC/CW) from verified IPv6 -> keep working IPv4 dest */
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, false, GBOX_DNS_MATCH, false, false, true, false, false, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_KEEP)
+		{
+			test_failf("unconfirmed valid dest + verified reply from other family: got %d, expected ACCEPT_KEEP", act);
+			failures++;
+		}
+
+		/* DS-Lite / CGNAT: dead IPv4 dest (unconfirmed) receiving unsolicited HelloL from verified IPv6 -> adopt IPv6 */
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, false, GBOX_DNS_MATCH, false, false, false, false, false, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_ADOPT)
+		{
+			test_failf("offline unconfirmed dest + unsolicited HelloL from IPv6: got %d, expected ACCEPT_ADOPT", act);
+			failures++;
+		}
+		/* Same even if peer was marked online by earlier unsolicited HelloL without any confirmed reply */
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, false, GBOX_DNS_MATCH, true, false, false, false, false, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_ADOPT)
+		{
+			test_failf("online unconfirmed dest + repeated HelloL from IPv6: got %d, expected ACCEPT_ADOPT", act);
+			failures++;
+		}
+
+		/* Offline dual-stack peer: unconfirmed IPv6 dest + verified IPv4 HelloL -> adopt IPv4 */
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, true, GBOX_DNS_MATCH, false, false, false, false, false, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_ADOPT)
+		{
+			test_failf("offline IPv6 dest + verified IPv4 source: got %d, expected ACCEPT_ADOPT", act);
+			failures++;
+		}
+
+		/* Offline peer whose old dest left DNS + verified new source -> adopt new source */
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, false, GBOX_DNS_NO_MATCH, false, false, false, false, false, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_ADOPT)
+		{
+			test_failf("offline old dest stale + verified new IP: got %d, expected ACCEPT_ADOPT", act);
+			failures++;
+		}
+
+		/* Online peer whose old dest left DNS -> reconnect (and throttle rapid repeats) */
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, true, GBOX_DNS_NO_MATCH, true, true, false, false, false, 1000, 0);
+		if(act != GBOX_IP_RECONNECT)
+		{
+			test_failf("online genuine IP change: got %d, expected RECONNECT", act);
+			failures++;
+		}
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, true, GBOX_DNS_NO_MATCH, true, true, false, false, false, 1005, 1000);
+		if(act != GBOX_IP_DROP_THROTTLED)
+		{
+			test_failf("online IP change within throttle window: got %d, expected DROP_THROTTLED", act);
+			failures++;
+		}
+
+		/* Transient DNS error on incoming lookup: keep online previously-verified source, drop unverified without reconnect */
+		act = gbox_eval_incoming_ip(GBOX_DNS_ERROR, false, GBOX_DNS_NO_MATCH, true, true, false, true, false, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_KEEP)
+		{
+			test_failf("DNS error on online previously-verified source: got %d, expected ACCEPT_KEEP", act);
+			failures++;
+		}
+		act = gbox_eval_incoming_ip(GBOX_DNS_ERROR, false, GBOX_DNS_NO_MATCH, true, true, false, false, false, 1000, 0);
+		if(act != GBOX_IP_DROP_THROTTLED)
+		{
+			test_failf("DNS error on unverified source: got %d, expected DROP_THROTTLED", act);
+			failures++;
+		}
+		/* Transient DNS error on proxy lookup must not replace a confirmed destination */
+		act = gbox_eval_incoming_ip(GBOX_DNS_MATCH, false, GBOX_DNS_ERROR, true, true, false, true, false, 1000, 0);
+		if(act != GBOX_IP_ACCEPT_KEEP)
+		{
+			test_failf("DNS error on proxy lookup with confirmed dest: got %d, expected ACCEPT_KEEP", act);
+			failures++;
+		}
+
+		/* Unverified source IP (genuine NO_MATCH) -> first triggers reconnect, repeats within 10s throttled, after 10s allowed */
+		act = gbox_eval_incoming_ip(GBOX_DNS_NO_MATCH, true, GBOX_DNS_MATCH, false, false, false, false, false, 1000, 0);
+		if(act != GBOX_IP_RECONNECT)
+		{
+			test_failf("unverified source first attempt: got %d, expected RECONNECT", act);
+			failures++;
+		}
+		act = gbox_eval_incoming_ip(GBOX_DNS_NO_MATCH, true, GBOX_DNS_MATCH, false, false, false, false, false, 1009, 1000);
+		if(act != GBOX_IP_DROP_THROTTLED)
+		{
+			test_failf("unverified source at +9s: got %d, expected DROP_THROTTLED", act);
+			failures++;
+		}
+		act = gbox_eval_incoming_ip(GBOX_DNS_NO_MATCH, true, GBOX_DNS_MATCH, false, false, false, false, false, 1010, 1000);
+		if(act != GBOX_IP_RECONNECT)
+		{
+			test_failf("unverified source at +10s: got %d, expected RECONNECT", act);
+			failures++;
+		}
+	}
+
+	/* 4. Hello retry & IPv6->IPv4 fast fallback timing */
+	{
+		enum gbox_hello_retry_action r;
+
+		/* Uninitialized -> INIT */
+		r = gbox_eval_hello_retry(false, false, false, false, false, true, false, false, 0, 180);
+		if(r != GBOX_RETRY_INIT)
+		{
+			test_failf("retry(uninit): got %d, expected INIT", r);
+			failures++;
+		}
+		/* Online or has_user or ignored -> NONE */
+		if(gbox_eval_hello_retry(true, true, false, false, false, true, true, false, 500, 180) != GBOX_RETRY_NONE ||
+		   gbox_eval_hello_retry(true, false, true, false, false, true, true, false, 500, 180) != GBOX_RETRY_NONE ||
+		   gbox_eval_hello_retry(true, false, false, true, false, true, true, false, 500, 180) != GBOX_RETRY_NONE)
+		{
+			test_failf("retry(online/has_user/ignored) expected NONE");
+			failures++;
+		}
+		/* Dual-stack IPv6 fast fallback at 10s, suppressed before 10s or after tried or with ipv4force */
+		if(gbox_eval_hello_retry(true, false, false, false, false, true, true, false, 9, 180) != GBOX_RETRY_NONE)
+		{
+			test_failf("retry(v6, 9s) expected NONE");
+			failures++;
+		}
+		if(gbox_eval_hello_retry(true, false, false, false, false, true, true, false, 10, 180) != GBOX_RETRY_IPV6_FALLBACK)
+		{
+			test_failf("retry(v6, 10s) expected IPV6_FALLBACK");
+			failures++;
+		}
+		if(gbox_eval_hello_retry(true, false, false, false, false, true, true, true, 10, 180) != GBOX_RETRY_NONE)
+		{
+			test_failf("retry(v6, already tried) expected NONE");
+			failures++;
+		}
+		if(gbox_eval_hello_retry(true, false, false, false, true, true, true, false, 10, 180) != GBOX_RETRY_NONE)
+		{
+			test_failf("retry(v6, ipv4force=1) expected NONE");
+			failures++;
+		}
+		/* Periodic retry at reconnect_interval */
+		if(gbox_eval_hello_retry(true, false, false, false, false, true, false, true, 179, 180) != GBOX_RETRY_NONE)
+		{
+			test_failf("retry(179s/180s) expected NONE");
+			failures++;
+		}
+		if(gbox_eval_hello_retry(true, false, false, false, false, true, false, true, 180, 180) != GBOX_RETRY_PERIODIC)
+		{
+			test_failf("retry(180s/180s) expected PERIODIC");
+			failures++;
+		}
+	}
+
+	return failures;
+}
+#endif
+
+static int run_net_sockaddr_tests(void)
+{
+	int failures = 0;
+	struct SOCKADDR sa;
+	IN_ADDR_T ip_in, ip_out;
+	socklen_t len;
+
+	/* IPv4 address round-trip through cs_sockaddr() / cs_sockaddr_ip() */
+	cs_inet_addr("127.0.0.1", &ip_in);
+	len = cs_sockaddr(&sa, &ip_in, 12345);
+	if(!len)
+	{
+		test_failf("cs_sockaddr(127.0.0.1) returned 0 (errno=%d)", errno);
+		failures++;
+	}
+	else
+	{
+		ip_out = cs_sockaddr_ip(&sa);
+		if(!IP_EQUAL(ip_in, ip_out))
+		{
+			test_failf("cs_sockaddr_ip(127.0.0.1) mismatch");
+			failures++;
+		}
+		if(ntohs(SIN_GET_PORT(sa)) != 12345)
+		{
+			test_failf("cs_sockaddr(127.0.0.1) port=%u, expected 12345", ntohs(SIN_GET_PORT(sa)));
+			failures++;
+		}
+	}
+
+#ifdef IPV6SUPPORT
+	/* Native IPv6 address round-trip when kernel IPv6 is available */
+	cs_inet_addr("2001:db8::42", &ip_in);
+	len = cs_sockaddr(&sa, &ip_in, 54321);
+	if(cs_ipv6_available())
+	{
+		if(len != sizeof(struct sockaddr_in6))
+		{
+			test_failf("cs_sockaddr(2001:db8::42) len=%u, expected %zu", (unsigned)len, sizeof(struct sockaddr_in6));
+			failures++;
+		}
+		else
+		{
+			struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&sa;
+			ip_out = cs_sockaddr_ip(&sa);
+			if(sin6->sin6_family != AF_INET6 || ntohs(sin6->sin6_port) != 54321 || !IP_EQUAL(ip_in, ip_out))
+			{
+				test_failf("cs_sockaddr(2001:db8::42) round-trip failed (family=%d port=%u)",
+					sin6->sin6_family, ntohs(sin6->sin6_port));
+				failures++;
+			}
+		}
+	}
+	else if(len != 0 || errno != EAFNOSUPPORT)
+	{
+		test_failf("cs_sockaddr(2001:db8::42) without kernel IPv6: len=%u errno=%d", (unsigned)len, errno);
+		failures++;
+	}
+#endif
+
+	return failures;
+}
+
 /* ========================================================================= */
 /*  Entry point                                                              */
 /* ========================================================================= */
@@ -4416,6 +4949,12 @@ int run_all_tests(void)
 	failures += run_suite("config: parsers & formatters",  run_config_parser_tests);
 	failures += run_suite("config: port tab bounds",       run_porttab_parser_tests);
 	failures += run_suite("config: mk_t formatting/leaks", run_mk_t_tests);
+#ifdef MODULE_GBOX
+	failures += run_suite("gbox: config parsing & bounds", run_gbox_config_tests);
+	failures += run_suite("gbox: decompression bounds",    run_gbox_decompress_tests);
+	failures += run_suite("gbox: IPv6/dual-stack policy",  run_gbox_network_policy_tests);
+#endif
+	failures += run_suite("net: cs_sockaddr round-trips",  run_net_sockaddr_tests);
 	failures += run_suite("core: b2i conversion",          run_b2i_tests);
 	failures += run_suite("core: cs_hexdump & cs_strncat", run_hexdump_tests);
 	failures += run_suite("core: b64decode termination",   run_b64decode_tests);

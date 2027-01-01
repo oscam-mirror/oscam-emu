@@ -1297,8 +1297,11 @@ static char *send_oscam_config_gbox(struct templatevars *vars, struct uriparams 
 	const char	*s;
 	uint16_t	gbox_dest_peers_tmp;
 
+	uint8_t prev_my_vers = cfg.gbox_my_vers;
 	setActiveSubMenu(vars, MNU_CFG_GBOX);
 	webif_save_config("gbox", vars, params);
+	if(cfg.gbox_my_vers != prev_my_vers && gbox_get_local_gbox_id())
+		{ gbox_write_version(); }
 	/*
 	 * Action when GetOnlinePeers is pressed
 	 */
