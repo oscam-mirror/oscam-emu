@@ -25,6 +25,10 @@ int32_t free_readerdb(void);
 int32_t write_server(void);
 void reload_readerdb(void);
 void reader_fixups_fn(void *var);
+#ifdef READER_VIACCESS
+uint8_t reader_get_ecmending(const struct s_reader *rdr);
+void reader_set_ecmending(struct s_reader *rdr, uint8_t val);
+#endif
 
 void chk_sidtab(char *token, char *value, struct s_sidtab *sidtab);
 int32_t init_sidtab(void);

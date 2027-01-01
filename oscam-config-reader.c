@@ -708,6 +708,68 @@ void ftab_fn(const char *token, char *value, void *setting, long ftab_type, FILE
 }
 
 #ifdef READER_VIACCESS
+#if !defined(__ATOMIC_RELAXED)
+static pthread_mutex_t viaccess_ecmending_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+uint8_t reader_get_ecmending(const struct s_reader *rdr)
+{
+#if defined(__ATOMIC_RELAXED)
+	return __atomic_load_n(&rdr->ecmending, __ATOMIC_RELAXED);
+#else
+	uint8_t val;
+	SAFE_MUTEX_LOCK_NOLOG(&viaccess_ecmending_lock);
+	val = rdr->ecmending;
+	SAFE_MUTEX_UNLOCK_NOLOG(&viaccess_ecmending_lock);
+	return val;
+#endif
+}
+
+void reader_set_ecmending(struct s_reader *rdr, uint8_t val)
+{
+	val = (val == 1) ? 1 : 0;
+#if defined(__ATOMIC_RELAXED)
+	__atomic_store_n(&rdr->ecmending, val, __ATOMIC_RELAXED);
+#else
+	SAFE_MUTEX_LOCK_NOLOG(&viaccess_ecmending_lock);
+	rdr->ecmending = val;
+	SAFE_MUTEX_UNLOCK_NOLOG(&viaccess_ecmending_lock);
+#endif
+}
+
+static void ecmending_fn(const char *token, char *value, void *setting, FILE *f)
+{
+	struct s_reader *rdr = setting;
+	if(value)
+	{
+		const char *p = value;
+		while(*p == ' ' || *p == '\t') { p++; }
+		if(*p == '\0')
+		{
+			reader_set_ecmending(rdr, 0);
+			return;
+		}
+		if(*p == '0' || *p == '1')
+		{
+			const char *q = p + 1;
+			while(*q == ' ' || *q == '\t') { q++; }
+			if(*q == '\0')
+			{
+				reader_set_ecmending(rdr, (uint8_t)(*p - '0'));
+				return;
+			}
+		}
+		cs_log("WARNING: invalid ecmending='%s' for reader '%s', using default 0", value, rdr->label);
+		reader_set_ecmending(rdr, 0);
+		return;
+	}
+	uint8_t cur = reader_get_ecmending(rdr);
+	if(cur || cfg.http_full_cfg)
+	{
+		fprintf_conf(f, token, "%u\n", cur ? 1U : 0U);
+	}
+}
+
 static void aeskeys_fn(const char *token, char *value, void *setting, FILE *f)
 {
 	struct s_reader *rdr = setting;
@@ -1361,6 +1423,7 @@ static const struct config_list reader_opts[] =
 	DEF_OPT_FUNC_X("chid"                         , OFS(fchid),                           ftab_fn, FTAB_READER | FTAB_CHID),
 	DEF_OPT_FUNC("class"                          , OFS(cltab),                           class_fn),
 #ifdef READER_VIACCESS
+	DEF_OPT_FUNC("ecmending"                      , 0,                                    ecmending_fn),
 	DEF_OPT_FUNC("aeskeys"                        , 0,                                    aeskeys_fn),
 #endif
 	DEF_OPT_FUNC("group"                          , OFS(grp),                             group_fn),
@@ -1466,6 +1529,9 @@ static bool reader_check_setting(const struct config_list *UNUSED(clist), void *
 #endif
 #ifdef WITH_AZBOX
 		"mode",
+#endif
+#ifdef READER_VIACCESS
+		"ecmending",
 #endif
 		"resetalways", "deprecated", "ndsversion",
 		0
