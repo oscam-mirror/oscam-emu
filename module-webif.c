@@ -3116,6 +3116,7 @@ static char *send_oscam_reader_config(struct templatevars *vars, struct uriparam
 
 #ifdef READER_VIACCESS
 	tpl_addVar(vars, TPLADD, "READOLDCLASSES", (rdr->read_old_classes == 1) ? "checked" : "");
+	tpl_addVar(vars, TPLADD, (reader_get_ecmending(rdr) == 1) ? "ECMENDING1" : "ECMENDING0", "selected");
 #endif
 
 	// Detect

@@ -60,6 +60,9 @@
 #include "reader-common.h"
 #include "csctapi/icc_async.h"
 #include "readers.h"
+#ifdef READER_VIACCESS
+#include "csctapi/atr.h"
+#endif
 #endif
 #ifdef WEBIF
 #include "module-webif-lib.h"
@@ -2470,6 +2473,1646 @@ static int run_aes_key_list_tests(void)
 	aes_clear_entries(&list);
 	return failures;
 }
+
+#ifdef WITH_CARDREADER
+#define TEST_VIA_TRACE_CAP 32
+#define TEST_VIA_MAX_ECM_PAYLOAD 255
+#define TEST_VIA_LONG_CAND_BODY_LEN 124
+#define TEST_VIA_LONG_CAND_SUBMIT_LEN 115
+#define TEST_VIA_LONG_PAIR_PAYLOAD_LEN 252
+
+struct test_via_cmd_entry {
+	uint8_t hdr[5];
+	int32_t len;
+};
+
+struct test_via_counts {
+	int total;
+	int prov_sel;
+	int geo;
+	int ins88;
+	int c0;
+	int fac;
+	int other;
+};
+
+struct test_via_card {
+	uint8_t cw[16];
+	uint16_t number_ecm;
+	int fail_first_c0;
+	int total_calls;
+	int prov_sel_calls;
+	int geo_calls;
+	int c0_calls;
+	int ins88_calls;
+	int fac_calls;
+	int other_calls;
+	bool fail_ins24;
+	bool fail_insf8;
+	bool fail_fac;
+	bool use_prov0;
+	bool skip_info_issuers;
+	uint8_t mutate_ecmending_on_c0; /* 0: off, 1: set 0, 2: set 1 on rejected C0 */
+	uint8_t emm_sw1;
+	uint8_t emm_sw2;
+	int ins1c_calls;
+	uint8_t ca28_mode; /* 0: 90 00, 1: refused 90 40, 2: truncated 1-byte reply */
+	int ca28_calls;
+	int32_t last_ca28_len;
+	/* Captured CA 88 ECM command length & payload */
+	uint8_t last_ins88_p3;
+	int32_t last_ins88_len;
+	uint8_t last_ins88_payload[TEST_VIA_MAX_ECM_PAYLOAD];
+	size_t last_ins88_payload_len;
+	bool ins88_len_error;
+	/* Bounded command trace (opt-in after setup) */
+	bool trace_enabled;
+	struct test_via_cmd_entry trace[TEST_VIA_TRACE_CAP];
+	size_t trace_len;
+	bool trace_overflow;
+};
+
+static int32_t test_via_card_write(struct s_reader *reader, const uint8_t *buf,
+	uint8_t *cta_res, uint16_t *cta_lr, int32_t l)
+{
+	struct test_via_card *st = (struct test_via_card *)reader->crdr_data;
+
+	st->total_calls++;
+	if(st->trace_enabled)
+	{
+		if(st->trace_len < TEST_VIA_TRACE_CAP)
+		{
+			struct test_via_cmd_entry *e = &st->trace[st->trace_len++];
+			size_t hdr_copy = (l > 0) ? ((size_t)l < sizeof(e->hdr) ? (size_t)l : sizeof(e->hdr)) : 0;
+			memset(e->hdr, 0, sizeof(e->hdr));
+			if(hdr_copy > 0)
+			{
+				memcpy(e->hdr, buf, hdr_copy);
+			}
+			e->len = l;
+		}
+		else
+		{
+			st->trace_overflow = true;
+		}
+	}
+
+	if(l < 5)
+	{
+		st->other_calls++;
+		st->ins88_len_error = true;
+		cta_res[0] = 0x67; cta_res[1] = 0x00; *cta_lr = 2;
+		return 1;
+	}
+
+	if(buf[0] == 0xca && buf[1] == 0x24 && st->fail_ins24)
+	{
+		st->other_calls++;
+		return 1;
+	}
+	if(buf[0] == 0xca && buf[1] == 0x28)
+	{
+		st->ca28_calls++;
+		st->other_calls++;
+		st->last_ca28_len = l;
+		if(st->ca28_mode == 2)
+		{
+			cta_res[0] = 0x90; *cta_lr = 1;
+			return 0;
+		}
+		if(st->ca28_mode == 1)
+		{
+			cta_res[0] = 0x90; cta_res[1] = 0x40; *cta_lr = 2;
+			return 0;
+		}
+		cta_res[0] = 0x90; cta_res[1] = 0x00; *cta_lr = 2;
+		return 0;
+	}
+	if(buf[0] == 0xca && buf[1] == 0xa4 && buf[2] == 0x00 && st->skip_info_issuers)
+	{
+		st->other_calls++;
+		cta_res[0] = 0x90; cta_res[1] = 0x40; *cta_lr = 2;
+		return 0;
+	}
+	if(buf[0] == 0xca && buf[1] == 0xa4 && buf[2] == 0x04)
+	{
+		st->prov_sel_calls++;
+		cta_res[0] = 0x90; cta_res[1] = 0x00; *cta_lr = 2;
+		return 0;
+	}
+
+	if(buf[0] == 0x87 && buf[1] == 0x02 && l >= 8 && buf[7] == 0x11 && st->fail_fac)
+	{
+		st->fac_calls++;
+		return 1;
+	}
+	if(buf[0] == 0x87 && buf[1] == 0x06)
+	{
+		st->fac_calls++;
+		cta_res[0] = 0x00;
+		cta_res[1] = 0x00;
+		cta_res[2] = (uint8_t)(st->number_ecm >> 8);
+		cta_res[3] = (uint8_t)(st->number_ecm & 0xFF);
+		cta_res[4] = 0x90; cta_res[5] = 0x00; *cta_lr = 6;
+		return 0;
+	}
+	if(buf[0] == 0xca && buf[1] == 0x1c)
+	{
+		st->ins1c_calls++;
+		st->other_calls++;
+		cta_res[0] = st->emm_sw1 ? st->emm_sw1 : 0x90;
+		cta_res[1] = st->emm_sw1 ? st->emm_sw2 : 0x00;
+		*cta_lr = 2;
+		return 0;
+	}
+	if(buf[0] == 0xca && buf[1] == 0xb8)
+	{
+		st->other_calls++;
+		uint8_t len = buf[4];
+		memset(cta_res, 0x01, len);
+		cta_res[len] = 0x90; cta_res[len + 1] = 0x00;
+		*cta_lr = (uint16_t)(len + 2);
+		return 0;
+	}
+	if(buf[0] == 0xca && buf[1] == 0xa4 && buf[2] == 0x02)
+	{
+		st->other_calls++;
+		cta_res[0] = 0x90; cta_res[1] = 0x40; *cta_lr = 2;
+		return 0;
+	}
+	if(buf[0] == 0xca && buf[1] == 0xf8)
+	{
+		st->geo_calls++;
+		if(st->fail_insf8)
+		{
+			return 1;
+		}
+		cta_res[0] = 0x90; cta_res[1] = 0x00; *cta_lr = 2;
+		return 0;
+	}
+	if(buf[0] == 0xca && buf[1] == 0x88)
+	{
+		st->ins88_calls++;
+		st->last_ins88_p3 = buf[4];
+		st->last_ins88_len = l;
+		st->last_ins88_payload_len = 0;
+		if((size_t)(l - 5) > sizeof(st->last_ins88_payload) || (l - 5) != (int32_t)buf[4])
+		{
+			st->ins88_len_error = true;
+			cta_res[0] = 0x67; cta_res[1] = 0x00; *cta_lr = 2;
+			return 1;
+		}
+		st->last_ins88_payload_len = (size_t)(l - 5);
+		if(st->last_ins88_payload_len > 0)
+		{
+			memcpy(st->last_ins88_payload, buf + 5, st->last_ins88_payload_len);
+		}
+		cta_res[0] = 0x90; cta_res[1] = 0x00; *cta_lr = 2;
+		return 0;
+	}
+	if(buf[0] == 0xca && buf[1] == 0xc0)
+	{
+		if(buf[4] == 0x1a)
+		{
+			st->other_calls++;
+			memset(cta_res, 0, 26);
+			if(st->use_prov0)
+			{
+				cta_res[0] = 0x00; cta_res[1] = 0x00; cta_res[2] = 0x00;
+			}
+			else
+			{
+				cta_res[0] = 0x03; cta_res[1] = 0x0b; cta_res[2] = 0x00;
+			}
+			cta_res[10] = 0x09;
+			cta_res[11] = 0x08;
+			cta_res[12] = 0x01;
+			cta_res[26] = 0x90; cta_res[27] = 0x00;
+			*cta_lr = 28;
+			return 0;
+		}
+		if(buf[4] == 0x12)
+		{
+			st->c0_calls++;
+			if(st->c0_calls <= st->fail_first_c0)
+			{
+				if(st->mutate_ecmending_on_c0)
+				{
+					reader_set_ecmending(reader, (uint8_t)(st->mutate_ecmending_on_c0 - 1));
+				}
+				cta_res[0] = 0x90; cta_res[1] = 0x40; *cta_lr = 2;
+				return 0;
+			}
+			cta_res[0] = 0xea;
+			cta_res[1] = 0x10;
+			memcpy(cta_res + 2, st->cw, 16);
+			cta_res[18] = 0x90; cta_res[19] = 0x00;
+			*cta_lr = 20;
+			return 0;
+		}
+	}
+
+	st->other_calls++;
+	cta_res[0] = 0x90; cta_res[1] = 0x00; *cta_lr = 2;
+	return 0;
+}
+
+static int32_t test_via_run_ecm(struct s_reader *rdr, const uint8_t *payload, size_t plen, struct s_ecm_answer *ea)
+{
+	ECM_REQUEST er;
+	size_t sct = plen + 1;
+	memset(&er, 0, sizeof(er));
+	er.ecm[0] = 0x80;
+	er.ecm[1] = (uint8_t)(0x70 | ((sct >> 8) & 0x0F));
+	er.ecm[2] = (uint8_t)(sct & 0xFF);
+	memcpy(er.ecm + 4, payload, plen);
+	er.ecmlen = (int16_t)(4 + plen);
+	memset(ea, 0, sizeof(*ea));
+	return reader_viaccess.do_ecm(rdr, &er, ea);
+}
+
+static void test_via_apply_3des(struct s_reader *rdr, uint8_t cw[16])
+{
+	des(cw, rdr->key_schedule1, 0);
+	des(cw, rdr->key_schedule2, 1);
+	des(cw, rdr->key_schedule1, 0);
+	des(cw + 8, rdr->key_schedule1, 0);
+	des(cw + 8, rdr->key_schedule2, 1);
+	des(cw + 8, rdr->key_schedule1, 0);
+}
+
+static int run_viaccess_nano98_tests(void)
+{
+	static const struct s_cardreader mock_crdr = {
+		.desc = "test-viaccess",
+		.card_write = test_via_card_write,
+	};
+	static const uint8_t raw_atr[ATR_MAX_SIZE] = {
+		0x3f, 0x77, 0x18, 0x00, 0x00, 0xc2, 0x14, 0x00, 0xc1, 0x68, 0x90, 0x00
+	};
+	static const uint8_t prov_hdr[5] = { 0x90, 0x03, 0x03, 0x0b, 0x09 };
+	int failures = 0;
+	struct s_reader rdr;
+	struct test_via_card card;
+	ATR atr;
+	struct s_ecm_answer ea;
+	uint8_t des_k1[8], des_k2[8];
+
+	memset(&rdr, 0, sizeof(rdr));
+	memset(&card, 0, sizeof(card));
+	snprintf(rdr.label, sizeof(rdr.label), "test-via");
+	rdr.crdr = &mock_crdr;
+	rdr.crdr_data = &card;
+
+	if(ATR_InitFromArray(&atr, raw_atr, 12) != ATR_OK ||
+	   reader_viaccess.card_init(&rdr, &atr) != OK)
+	{
+		test_failf("viaccess card_init failed");
+		NULLFREE(rdr.csystem_data);
+		return 1;
+	}
+
+	hex_decode("133457799bbcdff1", des_k1, 8);
+	hex_decode("0e329232ea6d0d73", des_k2, 8);
+	des_set_key(des_k1, rdr.key_schedule1);
+	des_set_key(des_k2, rdr.key_schedule2);
+	rdr.initCA28 = 1;
+
+	/* KAT vectors & bidirectional index switching (0x21 <-> fallback) on D9/0A offset 16 */
+	static const struct {
+		const char *label;
+		uint8_t idx;
+		const char *in_hex;
+		const char *exp_hex;
+	} vecs[] = {
+		{ "zero/0x21",      0x21, "00000000000000000000000000000000", "ef1dc8ff5629f474bfa3ee50aa7cf083" },
+		{ "zero/fallback",  0x00, "00000000000000000000000000000000", "e81b240ad87f32292c24ac038289ab7d" },
+		{ "allff/0x21",     0x21, "ffffffffffffffffffffffffffffffff", "6b4f5ff7d505110996ed6f0104272d06" },
+		{ "allff/fallback", 0x05, "ffffffffffffffffffffffffffffffff", "3d1e3066616c8f436a288e7f10fcf586" },
+		{ "hibits/0x21",    0x21, "808182838485868788898a8b8c8d8e8f", "70c9429238124155c73d071f86b8980f" },
+		{ "hibits/fb",      0xff, "808182838485868788898a8b8c8d8e8f", "5e60878bb3f2148b69c4b3f3d0d3bf71" },
+	};
+	size_t i;
+	for(i = 0; i < sizeof(vecs) / sizeof(vecs[0]); i++)
+	{
+		uint8_t p[5 + 26] = { 0 }, exp[16];
+		memcpy(p, prov_hdr, 5);
+		p[5 + 0] = 0xD9; p[5 + 1] = 0x0A;
+		p[5 + 16] = 0x98; p[5 + 17] = 0x08; p[5 + 25] = vecs[i].idx;
+		hex_decode(vecs[i].in_hex, card.cw, 16);
+		hex_decode(vecs[i].exp_hex, exp, 16);
+		if(test_via_run_ecm(&rdr, p, sizeof(p), &ea) != OK || memcmp(ea.cw, exp, 16) != 0)
+		{
+			report_mismatch("viaccess nano98", vecs[i].label, ea.cw, 16, vecs[i].exp_hex);
+			failures++;
+		}
+	}
+
+	/* Layouts 2 & 3, overlap precedence, false-positive guard, and truncation across all 3 layouts */
+	{
+		uint8_t exp21[16], exp21_e0[16], expfb[16];
+		hex_decode("000102030405060708090a0b0c0d0e0f", card.cw, 16);
+		hex_decode("e9d2db3a11a792b388f5498b7a62d5e9", exp21, 16);
+		hex_decode("ca2224abf87ce6e39453f95651b118b9", expfb, 16);
+		memcpy(exp21_e0, exp21, 16);
+		test_via_apply_3des(&rdr, exp21_e0);
+
+		/* Layout 2: D9/0A offset 19 (exact length 29) */
+		uint8_t p_d9_19[5 + 29] = { 0 };
+		memcpy(p_d9_19, prov_hdr, 5);
+		p_d9_19[5 + 0] = 0xD9; p_d9_19[5 + 1] = 0x0A;
+		p_d9_19[5 + 19] = 0x98; p_d9_19[5 + 20] = 0x08; p_d9_19[5 + 28] = 0x21;
+		if(test_via_run_ecm(&rdr, p_d9_19, sizeof(p_d9_19), &ea) != OK || memcmp(ea.cw, exp21, 16) != 0)
+			{ test_failf("viaccess nano98 D9 offset-19 layout failed"); failures++; }
+
+		/* Layout 3: E0/02 offset 4 (exact length 14, with valid CA28/3DES keys configured) */
+		uint8_t p_e0_4[5 + 14] = { 0 };
+		memcpy(p_e0_4, prov_hdr, 5);
+		p_e0_4[5 + 0] = 0xE0; p_e0_4[5 + 1] = 0x02; p_e0_4[5 + 2] = 0x0F; p_e0_4[5 + 3] = 0x02;
+		p_e0_4[5 + 4] = 0x98; p_e0_4[5 + 5] = 0x08; p_e0_4[5 + 13] = 0x21;
+		if(test_via_run_ecm(&rdr, p_e0_4, sizeof(p_e0_4), &ea) != OK || memcmp(ea.cw, exp21_e0, 16) != 0)
+			{ test_failf("viaccess nano98 E0 offset-4 layout failed"); failures++; }
+
+		/* Overlap precedence (len 29: offset 16=0x21, offset 19=0x77 -> offset 19 wins) */
+		uint8_t p_ovl[5 + 29] = { 0 };
+		memcpy(p_ovl, p_d9_19, sizeof(p_ovl));
+		p_ovl[5 + 16] = 0x98; p_ovl[5 + 17] = 0x08; p_ovl[5 + 25] = 0x21;
+		p_ovl[5 + 28] = 0x77;
+		if(test_via_run_ecm(&rdr, p_ovl, sizeof(p_ovl), &ea) != OK || memcmp(ea.cw, expfb, 16) != 0)
+			{ test_failf("viaccess nano98 overlap precedence failed"); failures++; }
+
+		/* False-positive guard (len 26: valid offset 16=0x21 containing 98 08 at 19..20) */
+		if(test_via_run_ecm(&rdr, p_ovl, 5 + 26, &ea) != OK || memcmp(ea.cw, exp21, 16) != 0)
+			{ test_failf("viaccess nano98 inner 98 08 false-rejected valid offset-16 payload"); failures++; }
+
+		/* Truncation boundaries across all 3 layouts (including trailing 0x98 and truncated D9/0A) */
+		const struct { const char *name; const uint8_t *buf; size_t len; } truncs[] = {
+			{ "D9/0A len 11",       p_ovl,   5 + 11 },
+			{ "D9@16 trailing 98",  p_ovl,   5 + 17 },
+			{ "D9@16 header only",  p_ovl,   5 + 18 },
+			{ "D9@16 len 25",       p_ovl,   5 + 25 },
+			{ "D9@19 trailing 98",  p_d9_19, 5 + 20 },
+			{ "D9@19 header only",  p_d9_19, 5 + 21 },
+			{ "D9@19 len 28",       p_d9_19, 5 + 28 },
+			{ "E0@4 trailing 98",   p_e0_4,  5 + 5  },
+			{ "E0@4 header only",   p_e0_4,  5 + 6  },
+			{ "E0@4 len 13",        p_e0_4,  5 + 13 },
+		};
+		for(i = 0; i < sizeof(truncs) / sizeof(truncs[0]); i++)
+		{
+			int prev_writes = card.ins88_calls;
+			if(test_via_run_ecm(&rdr, truncs[i].buf, truncs[i].len, &ea) != ERROR ||
+			   card.ins88_calls != prev_writes)
+			{
+				test_failf("viaccess nano98 truncation (%s) not rejected before I/O", truncs[i].name);
+				failures++;
+			}
+		}
+	}
+
+	/* Candidate isolation: failed Nano 98 candidate followed by valid plain candidate */
+	{
+		uint8_t sub1[5 + 26] = { 0 }, sub2[5 + 18] = { 0 };
+		uint8_t multi[2 + sizeof(sub1) + 2 + sizeof(sub2)], raw[16];
+		hex_decode("000102030405060708090a0b0c0d0e0f", raw, 16);
+		memcpy(card.cw, raw, 16);
+
+		memcpy(sub1, prov_hdr, 5);
+		sub1[5 + 0] = 0xD9; sub1[5 + 1] = 0x0A;
+		sub1[5 + 16] = 0x98; sub1[5 + 17] = 0x08; sub1[5 + 25] = 0x21;
+
+		memcpy(sub2, prov_hdr, 5);
+		sub2[5 + 0] = 0xEA; sub2[5 + 1] = 0x10;
+
+		size_t pos = 0;
+		multi[pos++] = 0x80; multi[pos++] = (uint8_t)sizeof(sub1);
+		memcpy(multi + pos, sub1, sizeof(sub1)); pos += sizeof(sub1);
+		multi[pos++] = 0x80; multi[pos++] = (uint8_t)sizeof(sub2);
+		memcpy(multi + pos, sub2, sizeof(sub2)); pos += sizeof(sub2);
+
+		card.c0_calls = 0;
+		card.fail_first_c0 = 1;
+		if(test_via_run_ecm(&rdr, multi, pos, &ea) != OK || memcmp(ea.cw, raw, 16) != 0)
+			{ test_failf("viaccess nano98 leaked state across failed candidate"); failures++; }
+		card.fail_first_c0 = 0;
+	}
+
+	/* Combined processing order (D2/AES -> Nano 98 -> E0/3DES -> SubECM) & failed post-AES */
+	{
+		uint8_t aes_key[16], card_cw[16], expected[16], zero[16] = { 0 }, rw[16];
+		AES_KEY ek;
+		hex_decode("00112233445566778899aabbccddeeff", aes_key, 16);
+		AES_set_encrypt_key(aes_key, 128, &ek);
+		AES_encrypt(zero, card_cw, &ek);
+		add_aes_entry(&rdr.aes_list, 0x0500, 0x030B00, 2, aes_key);
+
+		/* Step 2 (D2/AES) -> 00..00 -> Step 3 (Nano 98 0x21) -> Step 4 (E0/3DES) -> Step 5 (SubECM) */
+		hex_decode("ef1dc8ff5629f474bfa3ee50aa7cf083", expected, 16);
+		test_via_apply_3des(&rdr, expected);
+		memcpy(rw, expected, 16);
+		memcpy(expected, rw + 4, 4);     memcpy(expected + 4, rw, 4);
+		memcpy(expected + 8, rw + 12, 4); memcpy(expected + 12, rw + 8, 4);
+
+		uint8_t p[4 + 9 + 26] = { 0 };
+		p[0] = 0xD2; p[1] = 0x02; p[2] = 0x0d; p[3] = 0x02;
+		p[4] = 0x40; p[5] = 0x07; p[6] = 0x03; p[7] = 0x0b; p[8] = 0x00;
+		p[9] = 0x09; p[10] = 0x00; p[11] = 0x01; p[12] = 0x01;
+		p[13 + 0] = 0xD9; p[13 + 1] = 0x0A;
+		p[13 + 12] = 0xE0; p[13 + 13] = 0x02; p[13 + 14] = 0x0F; p[13 + 15] = 0x02;
+		p[13 + 16] = 0x98; p[13 + 17] = 0x08; p[13 + 25] = 0x21;
+
+		memcpy(card.cw, card_cw, 16);
+		if(test_via_run_ecm(&rdr, p, sizeof(p), &ea) != OK || memcmp(ea.cw, expected, 16) != 0)
+			{ test_failf("viaccess combined D2->Nano98->E0->SubECM order failed"); failures++; }
+
+		/* Failed post-AES must return ERROR and preserve error msglog */
+		aes_clear_entries(&rdr.aes_list);
+		rdr.initCA28 = 0;
+		if(test_via_run_ecm(&rdr, p, sizeof(p), &ea) != ERROR || strstr(ea.msglog, "Missing AES key") == NULL)
+			{ test_failf("viaccess failed post-AES did not fail closed"); failures++; }
+	}
+
+	aes_clear_entries(&rdr.aes_list);
+	NULLFREE(rdr.csystem_data);
+	return failures;
+}
+
+static void test_via_build_long_sub(uint8_t out[9 + 18], uint16_t ecm_num, uint8_t ending)
+{
+	memset(out, 0, 9 + 18);
+	out[0] = 0x40; out[1] = 0x07;
+	out[2] = 0x03; out[3] = 0x0b; out[4] = 0x00;
+	out[5] = 0x09;
+	out[6] = (uint8_t)(ecm_num >> 8);
+	out[7] = (uint8_t)(ecm_num & 0xFF);
+	out[8] = ending;
+	out[9] = 0xEA; out[10] = 0x10;
+}
+
+static int run_viaccess_ecmending_tests(void)
+{
+	static const struct s_cardreader mock_crdr = {
+		.desc = "test-viaccess",
+		.card_write = test_via_card_write,
+	};
+	static const uint8_t raw_atr[ATR_MAX_SIZE] = {
+		0x3f, 0x77, 0x18, 0x00, 0x00, 0xc2, 0x14, 0x00, 0xc1, 0x68, 0x90, 0x00
+	};
+	int failures = 0;
+	struct s_reader rdr;
+	struct test_via_card card;
+	ATR atr;
+	struct s_ecm_answer ea;
+	uint8_t raw_cw[16], swapped_cw[16];
+	size_t i;
+
+	/* 1. Config parser validation: genuine 0/1 option, default 0 on empty/invalid */
+	{
+		static const struct { const char *val; uint8_t exp; } cfg_cases[] = {
+			{ "",    0 }, { "0",   0 }, { "1",  1 }, { " 1 ", 1 }, { " 0 ", 0 },
+			{ "2",   0 }, { "-1",  0 }, { "01", 0 }, { "10",  0 }, { "1x",  0 }, { "abc", 0 },
+		};
+		memset(&rdr, 0, sizeof(rdr));
+		snprintf(rdr.label, sizeof(rdr.label), "test-via-cfg");
+		for(i = 0; i < sizeof(cfg_cases) / sizeof(cfg_cases[0]); i++)
+		{
+			char buf[16];
+			snprintf(buf, sizeof(buf), "%s", cfg_cases[i].val);
+			reader_set_ecmending(&rdr, (cfg_cases[i].exp == 0) ? 1 : 0); /* ensure handler actually writes it */
+			chk_reader("ecmending", buf, &rdr);
+			if(reader_get_ecmending(&rdr) != cfg_cases[i].exp)
+			{
+				test_failf("chk_reader(ecmending='%s') -> %u, expected %u",
+					cfg_cases[i].val, reader_get_ecmending(&rdr), cfg_cases[i].exp);
+				failures++;
+			}
+		}
+	}
+
+	hex_decode("00112233445566778899aabbccddeeff", raw_cw, 16);
+	memcpy(swapped_cw, raw_cw + 4, 4);      memcpy(swapped_cw + 4, raw_cw, 4);
+	memcpy(swapped_cw + 8, raw_cw + 12, 4); memcpy(swapped_cw + 12, raw_cw + 8, 4);
+
+	/* 2. Card with reported number_ecm = 0x0567 */
+	memset(&rdr, 0, sizeof(rdr));
+	memset(&card, 0, sizeof(card));
+	snprintf(rdr.label, sizeof(rdr.label), "test-via-end");
+	rdr.crdr = &mock_crdr;
+	rdr.crdr_data = &card;
+	card.number_ecm = 0x0567;
+	memcpy(card.cw, raw_cw, 16);
+
+	if(ATR_InitFromArray(&atr, raw_atr, 12) != ATR_OK ||
+	   reader_viaccess.card_init(&rdr, &atr) != OK)
+	{
+		test_failf("viaccess card_init failed (number_ecm=0x0567)");
+		NULLFREE(rdr.csystem_data);
+		return failures + 1;
+	}
+
+	static const struct {
+		uint8_t mode;
+		uint16_t ecm_num;
+		uint8_t ending;
+		int32_t exp_rc;
+		bool exp_swap;
+	} sel_cases[] = {
+		{ 0, 0x0567, 0x00, OK,    false },
+		{ 0, 0x0567, 0x01, ERROR, false },
+		{ 0, 0x0567, 0xFF, OK,    false },
+		{ 0, 0x0567, 0x02, OK,    false },
+		{ 0, 0x0568, 0x00, ERROR, false },
+		{ 1, 0x0567, 0x00, ERROR, false },
+		{ 1, 0x0567, 0x01, OK,    true  },
+		{ 1, 0x0567, 0xFF, OK,    false },
+		{ 1, 0x0567, 0x02, OK,    false },
+		{ 1, 0x0568, 0x01, ERROR, false },
+	};
+	for(i = 0; i < sizeof(sel_cases) / sizeof(sel_cases[0]); i++)
+	{
+		uint8_t sub[9 + 18];
+		int prev_writes = card.ins88_calls;
+		int prev_fac = card.fac_calls;
+		reader_set_ecmending(&rdr, sel_cases[i].mode);
+		test_via_build_long_sub(sub, sel_cases[i].ecm_num, sel_cases[i].ending);
+		int32_t rc = test_via_run_ecm(&rdr, sub, sizeof(sub), &ea);
+		if(rc != sel_cases[i].exp_rc)
+		{
+			test_failf("ecmending=%u num=%04x end=%02x: rc=%d expected %d",
+				sel_cases[i].mode, sel_cases[i].ecm_num, sel_cases[i].ending, rc, sel_cases[i].exp_rc);
+			failures++;
+		}
+		else if(rc == OK)
+		{
+			const uint8_t *exp_cw = sel_cases[i].exp_swap ? swapped_cw : raw_cw;
+			if(memcmp(ea.cw, exp_cw, 16) != 0)
+			{
+				test_failf("ecmending=%u end=%02x: unexpected CW swap state",
+					sel_cases[i].mode, sel_cases[i].ending);
+				failures++;
+			}
+		}
+		else if(card.ins88_calls != prev_writes || card.fac_calls != prev_fac)
+		{
+			test_failf("ecmending=%u num=%04x end=%02x: skipped candidate triggered card I/O (ins88=%d fac=%d)",
+				sel_cases[i].mode, sel_cases[i].ecm_num, sel_cases[i].ending,
+				card.ins88_calls - prev_writes, card.fac_calls - prev_fac);
+			failures++;
+		}
+	}
+
+	/* 3. Multi-candidate long ECM with both ending 00 and ending 01 for 0x0567 */
+	{
+		uint8_t sub00[9 + 18], sub01[9 + 18], multi[2 + sizeof(sub00) + 2 + sizeof(sub01)];
+		test_via_build_long_sub(sub00, 0x0567, 0x00);
+		test_via_build_long_sub(sub01, 0x0567, 0x01);
+		size_t pos = 0;
+		multi[pos++] = 0x80; multi[pos++] = (uint8_t)sizeof(sub00);
+		memcpy(multi + pos, sub00, sizeof(sub00)); pos += sizeof(sub00);
+		multi[pos++] = 0x80; multi[pos++] = (uint8_t)sizeof(sub01);
+		memcpy(multi + pos, sub01, sizeof(sub01)); pos += sizeof(sub01);
+
+		reader_set_ecmending(&rdr, 0);
+		if(test_via_run_ecm(&rdr, multi, pos, &ea) != OK || memcmp(ea.cw, raw_cw, 16) != 0)
+			{ test_failf("ecmending=0 multi-candidate did not select ending 00"); failures++; }
+
+		reader_set_ecmending(&rdr, 1);
+		if(test_via_run_ecm(&rdr, multi, pos, &ea) != OK || memcmp(ea.cw, swapped_cw, 16) != 0)
+			{ test_failf("ecmending=1 multi-candidate did not select ending 01 with swap"); failures++; }
+	}
+
+	/* 4. Short ECM (90 03) unaffected by ecmending=0 or 1 */
+	{
+		uint8_t short_ecm[5 + 18] = { 0 };
+		short_ecm[0] = 0x90; short_ecm[1] = 0x03;
+		short_ecm[2] = 0x03; short_ecm[3] = 0x0b; short_ecm[4] = 0x09;
+		short_ecm[5] = 0xEA; short_ecm[6] = 0x10;
+		for(i = 0; i < 2; i++)
+		{
+			reader_set_ecmending(&rdr, (uint8_t)i);
+			if(test_via_run_ecm(&rdr, short_ecm, sizeof(short_ecm), &ea) != OK ||
+			   memcmp(ea.cw, raw_cw, 16) != 0)
+				{ test_failf("short ECM affected by ecmending=%zu", i); failures++; }
+		}
+	}
+
+	NULLFREE(rdr.csystem_data);
+
+	/* 5. Card without reported number_ecm (0): both ending 00 and 01 eligible in both modes */
+	memset(&rdr, 0, sizeof(rdr));
+	memset(&card, 0, sizeof(card));
+	snprintf(rdr.label, sizeof(rdr.label), "test-via-nonum");
+	rdr.crdr = &mock_crdr;
+	rdr.crdr_data = &card;
+	card.number_ecm = 0;
+	memcpy(card.cw, raw_cw, 16);
+
+	if(ATR_InitFromArray(&atr, raw_atr, 12) != ATR_OK ||
+	   reader_viaccess.card_init(&rdr, &atr) != OK)
+	{
+		test_failf("viaccess card_init failed (number_ecm=0)");
+		NULLFREE(rdr.csystem_data);
+		return failures + 1;
+	}
+	for(i = 0; i < 4; i++)
+	{
+		uint8_t sub[9 + 18];
+		uint8_t mode = (uint8_t)(i >> 1);
+		uint8_t ending = (uint8_t)(i & 1);
+		reader_set_ecmending(&rdr, mode);
+		test_via_build_long_sub(sub, 0x0567, ending);
+		const uint8_t *exp_cw = (ending == 0x01) ? swapped_cw : raw_cw;
+		if(test_via_run_ecm(&rdr, sub, sizeof(sub), &ea) != OK || memcmp(ea.cw, exp_cw, 16) != 0)
+		{
+			test_failf("number_ecm=0 ecmending=%u end=%02x failed", mode, ending);
+			failures++;
+		}
+	}
+
+	NULLFREE(rdr.csystem_data);
+	return failures;
+}
+
+static bool test_via_schedules_zero(const struct s_reader *rdr)
+{
+	static const uint32_t zeros[32] = { 0 };
+	return memcmp(rdr->key_schedule1, zeros, sizeof(zeros)) == 0 &&
+	       memcmp(rdr->key_schedule2, zeros, sizeof(zeros)) == 0;
+}
+
+static int run_viaccess_e0_reset_tests(void)
+{
+	static const struct s_cardreader mock_crdr = {
+		.desc = "test-viaccess",
+		.card_write = test_via_card_write,
+	};
+	static const uint8_t raw_atr[ATR_MAX_SIZE] = {
+		0x3f, 0x77, 0x18, 0x00, 0x00, 0xc2, 0x14, 0x00, 0xc1, 0x68, 0x90, 0x00
+	};
+	static const uint8_t boxkey[4] = { 0x11, 0x22, 0x33, 0x44 };
+	uint8_t des_key[16], raw_cw[16], e0_cw[16];
+	uint8_t e0_ecm[5 + 4 + 18] = { 0 };
+	int failures = 0;
+	struct s_reader rdr;
+	struct test_via_card card;
+	ATR atr;
+	struct s_ecm_answer ea;
+
+	hex_decode("133457799bbcdff10e329232ea6d0d73", des_key, 16);
+	hex_decode("00112233445566778899aabbccddeeff", raw_cw, 16);
+
+	e0_ecm[0] = 0x90; e0_ecm[1] = 0x03; e0_ecm[2] = 0x03; e0_ecm[3] = 0x0b; e0_ecm[4] = 0x09;
+	e0_ecm[5] = 0xE0; e0_ecm[6] = 0x02; e0_ecm[7] = 0x0F; e0_ecm[8] = 0x02;
+	e0_ecm[9] = 0xEA; e0_ecm[10] = 0x10;
+
+	memset(&rdr, 0, sizeof(rdr));
+	memset(&card, 0, sizeof(card));
+	snprintf(rdr.label, sizeof(rdr.label), "test-via-e0");
+	rdr.crdr = &mock_crdr;
+	rdr.crdr_data = &card;
+	memcpy(rdr.boxkey, boxkey, sizeof(boxkey));
+	rdr.boxkey_length = sizeof(boxkey);
+	memcpy(rdr.des_key, des_key, sizeof(des_key));
+	rdr.des_key_length = sizeof(des_key);
+	memcpy(card.cw, raw_cw, 16);
+
+	/* 1. Initial card_init + card_info succeeds and activates CA 28 / E0 */
+	if(ATR_InitFromArray(&atr, raw_atr, 12) != ATR_OK ||
+	   reader_viaccess.card_init(&rdr, &atr) != OK)
+	{
+		test_failf("viaccess E0 test: initial card_init failed");
+		NULLFREE(rdr.csystem_data);
+		return 1;
+	}
+	card.skip_info_issuers = true;
+	if(reader_viaccess.card_info(&rdr) != OK || rdr.initCA28 != 1 || test_via_schedules_zero(&rdr))
+		{ test_failf("viaccess E0 test: initial card_info did not initialize CA 28"); failures++; }
+
+	memcpy(e0_cw, raw_cw, 16);
+	test_via_apply_3des(&rdr, e0_cw);
+	if(test_via_run_ecm(&rdr, e0_ecm, sizeof(e0_ecm), &ea) != OK || memcmp(ea.cw, e0_cw, 16) != 0)
+		{ test_failf("viaccess E0 test: initial E0 ECM did not apply 3DES"); failures++; }
+
+	/* 2. Card reset via card_init clears E0 state and schedules while keeping configured keys */
+	card.skip_info_issuers = false;
+	NULLFREE(rdr.csystem_data);
+	if(reader_viaccess.card_init(&rdr, &atr) != OK)
+		{ test_failf("viaccess E0 test: reset card_init failed"); failures++; }
+	if(rdr.initCA28 != 0 || !test_via_schedules_zero(&rdr))
+		{ test_failf("viaccess E0 test: card_init left stale E0 readiness or schedules"); failures++; }
+	if(rdr.boxkey_length != sizeof(boxkey) || memcmp(rdr.boxkey, boxkey, sizeof(boxkey)) != 0 ||
+	   rdr.des_key_length != sizeof(des_key) || memcmp(rdr.des_key, des_key, sizeof(des_key)) != 0)
+		{ test_failf("viaccess E0 test: card_init clobbered configured boxkey/des_key"); failures++; }
+
+	/* 3. Early card_info failure leaves E0 inactive; subsequent E0 ECM must not run stale 3DES */
+	card.fail_ins24 = true;
+	if(reader_viaccess.card_info(&rdr) != ERROR)
+		{ test_failf("viaccess E0 test: expected early card_info failure"); failures++; }
+	if(rdr.initCA28 != 0 || !test_via_schedules_zero(&rdr))
+		{ test_failf("viaccess E0 test: failed card_info left E0 state non-zero"); failures++; }
+	if(test_via_run_ecm(&rdr, e0_ecm, sizeof(e0_ecm), &ea) != OK ||
+	   memcmp(ea.cw, raw_cw, 16) != 0 || strstr(ea.msglog, "no valid boxkey") == NULL)
+		{ test_failf("viaccess E0 test: stale 3DES ran after reset + failed card_info"); failures++; }
+
+	/* 4. Subsequent successful card_info re-enables CA 28 using preserved keys */
+	card.fail_ins24 = false;
+	card.skip_info_issuers = true;
+	if(reader_viaccess.card_info(&rdr) != OK || rdr.initCA28 != 1 || test_via_schedules_zero(&rdr))
+		{ test_failf("viaccess E0 test: recovery card_info failed to re-enable CA 28"); failures++; }
+	if(test_via_run_ecm(&rdr, e0_ecm, sizeof(e0_ecm), &ea) != OK || memcmp(ea.cw, e0_cw, 16) != 0)
+		{ test_failf("viaccess E0 test: E0 ECM failed after CA 28 recovery"); failures++; }
+
+	/* 5. Direct card_info refresh that fails early on a live card preserves active E0 state */
+	card.fail_ins24 = true;
+	if(reader_viaccess.card_info(&rdr) != ERROR || rdr.initCA28 != 1 || test_via_schedules_zero(&rdr))
+		{ test_failf("viaccess E0 test: early live card_info failure clobbered active E0 state"); failures++; }
+	if(test_via_run_ecm(&rdr, e0_ecm, sizeof(e0_ecm), &ea) != OK || memcmp(ea.cw, e0_cw, 16) != 0)
+		{ test_failf("viaccess E0 test: E0 ECM failed after transient live card_info error"); failures++; }
+
+	/* 6. Explicit CA 28 refusal (90 40) and truncated 1-byte CA 28 reply keep E0 inactive */
+	card.fail_ins24 = false;
+	if(reader_viaccess.card_info(&rdr) != OK || rdr.initCA28 != 1)
+		{ test_failf("viaccess E0 test: card_info before CA 28 refusal test failed"); failures++; }
+	card.ca28_mode = 1;
+	if(reader_viaccess.card_info(&rdr) != OK || rdr.initCA28 != 0 || !test_via_schedules_zero(&rdr))
+		{ test_failf("viaccess E0 test: CA 28 refusal left stale E0 state"); failures++; }
+	if(test_via_run_ecm(&rdr, e0_ecm, sizeof(e0_ecm), &ea) != OK || memcmp(ea.cw, raw_cw, 16) != 0)
+		{ test_failf("viaccess E0 test: 3DES ran after CA 28 refusal"); failures++; }
+
+	card.ca28_mode = 0;
+	if(reader_viaccess.card_info(&rdr) != OK || rdr.initCA28 != 1)
+		{ test_failf("viaccess E0 test: card_info before truncated CA 28 test failed"); failures++; }
+	card.ca28_mode = 2;
+	if(reader_viaccess.card_info(&rdr) != OK || rdr.initCA28 != 0 || !test_via_schedules_zero(&rdr))
+		{ test_failf("viaccess E0 test: truncated CA 28 reply left stale E0 state"); failures++; }
+	card.ca28_mode = 0;
+
+	/* 7. Oversized boxkey (>4) and short des_key (<16) skip CA 28 safely without over-read */
+	{
+		static const struct { uint8_t bk_len; uint8_t dk_len; } bad_lens[] = {
+			{ 8,  16 },
+			{ 16, 16 },
+			{ 4,  8  },
+		};
+		size_t i;
+		for(i = 0; i < sizeof(bad_lens) / sizeof(bad_lens[0]); i++)
+		{
+			int prev_ca28 = card.ca28_calls;
+			rdr.boxkey_length = bad_lens[i].bk_len;
+			rdr.des_key_length = bad_lens[i].dk_len;
+			if(reader_viaccess.card_info(&rdr) != OK || rdr.initCA28 != 0 ||
+			   !test_via_schedules_zero(&rdr) || card.ca28_calls != prev_ca28)
+			{
+				test_failf("viaccess E0 test: invalid key lengths (%u/%u) should skip CA 28",
+					bad_lens[i].bk_len, bad_lens[i].dk_len);
+				failures++;
+			}
+		}
+		rdr.boxkey_length = sizeof(boxkey);
+		rdr.des_key_length = sizeof(des_key);
+	}
+
+	/* 8. card_done clears E0 state and schedules while keeping configured keys */
+	if(reader_viaccess.card_info(&rdr) != OK || rdr.initCA28 != 1 || card.last_ca28_len != 9)
+		{ test_failf("viaccess E0 test: card_info before card_done failed (ca28_len=%d)", card.last_ca28_len); failures++; }
+	if(!reader_viaccess.card_done)
+		{ test_failf("viaccess E0 test: reader_viaccess.card_done is NULL"); failures++; }
+	else
+	{
+		reader_viaccess.card_done(&rdr);
+		if(rdr.initCA28 != 0 || !test_via_schedules_zero(&rdr))
+			{ test_failf("viaccess E0 test: card_done left stale E0 state"); failures++; }
+		if(rdr.boxkey_length != sizeof(boxkey) || rdr.des_key_length != sizeof(des_key))
+			{ test_failf("viaccess E0 test: card_done clobbered configured keys"); failures++; }
+	}
+
+	NULLFREE(rdr.csystem_data);
+	return failures;
+}
+
+static struct test_via_counts test_via_snapshot_counts(const struct test_via_card *card)
+{
+	struct test_via_counts c;
+	c.total = card->total_calls;
+	c.prov_sel = card->prov_sel_calls;
+	c.geo = card->geo_calls;
+	c.ins88 = card->ins88_calls;
+	c.c0 = card->c0_calls;
+	c.fac = card->fac_calls;
+	c.other = card->other_calls;
+	return c;
+}
+
+static struct test_via_counts test_via_diff_counts(const struct test_via_counts *after,
+	const struct test_via_counts *before)
+{
+	struct test_via_counts d;
+	d.total = after->total - before->total;
+	d.prov_sel = after->prov_sel - before->prov_sel;
+	d.geo = after->geo - before->geo;
+	d.ins88 = after->ins88 - before->ins88;
+	d.c0 = after->c0 - before->c0;
+	d.fac = after->fac - before->fac;
+	d.other = after->other - before->other;
+	return d;
+}
+
+static void test_via_prepare_capture(struct test_via_card *card)
+{
+	card->last_ins88_p3 = 0;
+	card->last_ins88_len = 0;
+	memset(card->last_ins88_payload, 0, sizeof(card->last_ins88_payload));
+	card->last_ins88_payload_len = 0;
+	card->ins88_len_error = false;
+	card->trace_len = 0;
+	card->trace_overflow = false;
+	card->trace_enabled = true;
+}
+
+static size_t test_via_build_full_candidate(uint8_t out[TEST_VIA_LONG_CAND_BODY_LEN],
+	uint16_t ecm_num, uint8_t ending, uint8_t marker)
+{
+	size_t pos = 0, i;
+
+	/* Long provider field (9 bytes): 40 07 <prov:3> <key:1> <ecm_num:2> <ending:1> */
+	out[pos++] = 0x40; out[pos++] = 0x07;
+	out[pos++] = 0x03; out[pos++] = 0x0b; out[pos++] = 0x00;
+	out[pos++] = 0x09;
+	out[pos++] = (uint8_t)(ecm_num >> 8);
+	out[pos++] = (uint8_t)(ecm_num & 0xFF);
+	out[pos++] = ending;
+
+	/* DE/04 (6 bytes) */
+	out[pos++] = 0xDE; out[pos++] = 0x04;
+	out[pos++] = marker;
+	out[pos++] = (uint8_t)(marker ^ 0x01);
+	out[pos++] = (uint8_t)(marker ^ 0x02);
+	out[pos++] = (uint8_t)(marker ^ 0x03);
+
+	/* E0/02 (4 bytes) */
+	out[pos++] = 0xE0; out[pos++] = 0x02;
+	out[pos++] = (uint8_t)(0x10 | (marker & 0x0F));
+	out[pos++] = 0x02;
+
+	/* Three E2/03 fields (15 bytes total) */
+	for(i = 0; i < 3; i++)
+	{
+		out[pos++] = 0xE2; out[pos++] = 0x03;
+		out[pos++] = (uint8_t)(marker + (uint8_t)(i * 3));
+		out[pos++] = (uint8_t)(marker + (uint8_t)(i * 3 + 1));
+		out[pos++] = (uint8_t)(marker + (uint8_t)(i * 3 + 2));
+	}
+
+	/* D8/3C opaque synthetic test data (62 bytes: 2 + 60) */
+	out[pos++] = 0xD8; out[pos++] = 0x3C;
+	for(i = 0; i < 60; i++)
+	{
+		out[pos++] = (uint8_t)(marker ^ (uint8_t)(0x40 + i));
+	}
+
+	/* EA/10 (18 bytes: 2 + 16) */
+	out[pos++] = 0xEA; out[pos++] = 0x10;
+	for(i = 0; i < 16; i++)
+	{
+		out[pos++] = (uint8_t)(marker + (uint8_t)(0x80 + i));
+	}
+
+	/* F0/08 (10 bytes: 2 + 8) */
+	out[pos++] = 0xF0; out[pos++] = 0x08;
+	for(i = 0; i < 8; i++)
+	{
+		out[pos++] = (uint8_t)(marker ^ (uint8_t)(0xC0 + i));
+	}
+
+	return pos;
+}
+
+static size_t test_via_build_full_pair(uint8_t out[TEST_VIA_LONG_PAIR_PAYLOAD_LEN],
+	uint16_t ecm_num, uint8_t marker0, uint8_t marker1)
+{
+	size_t pos = 0, len;
+
+	out[pos++] = 0x80;
+	out[pos++] = TEST_VIA_LONG_CAND_BODY_LEN;
+	len = test_via_build_full_candidate(out + pos, ecm_num, 0x00, marker0);
+	if(len != TEST_VIA_LONG_CAND_BODY_LEN) { return 0; }
+	pos += len;
+
+	out[pos++] = 0x80;
+	out[pos++] = TEST_VIA_LONG_CAND_BODY_LEN;
+	len = test_via_build_full_candidate(out + pos, ecm_num, 0x01, marker1);
+	if(len != TEST_VIA_LONG_CAND_BODY_LEN) { return 0; }
+	pos += len;
+
+	return pos;
+}
+
+static bool test_via_trace_matches_expected(const struct test_via_card *card, bool expect_prov,
+	char *first_unexp, size_t first_unexp_sz)
+{
+	size_t exp_count = expect_prov ? 3 : 2;
+	size_t i;
+
+	for(i = 0; i < card->trace_len; i++)
+	{
+		const struct test_via_cmd_entry *e = &card->trace[i];
+		bool ok = false;
+		if(i < exp_count)
+		{
+			size_t slot = expect_prov ? i : (i + 1);
+			if(slot == 0)
+			{
+				ok = (e->len == 8 && e->hdr[0] == 0xca && e->hdr[1] == 0xa4 && e->hdr[2] == 0x04);
+			}
+			else if(slot == 1)
+			{
+				ok = (e->len == 5 + TEST_VIA_LONG_CAND_SUBMIT_LEN && e->hdr[0] == 0xca && e->hdr[1] == 0x88);
+			}
+			else if(slot == 2)
+			{
+				ok = (e->len == 5 && e->hdr[0] == 0xca && e->hdr[1] == 0xc0 && e->hdr[4] == 0x12);
+			}
+		}
+		if(!ok)
+		{
+			snprintf(first_unexp, first_unexp_sz, "#%zu %02X %02X %02X %02X %02X (len=%d)",
+				i, e->hdr[0], e->hdr[1], e->hdr[2], e->hdr[3], e->hdr[4], e->len);
+			return false;
+		}
+	}
+
+	if(card->trace_overflow)
+	{
+		snprintf(first_unexp, first_unexp_sz, "trace overflow");
+		return false;
+	}
+	if(card->trace_len != exp_count)
+	{
+		snprintf(first_unexp, first_unexp_sz, "none (only %zu/%zu commands)", card->trace_len, exp_count);
+		return false;
+	}
+	snprintf(first_unexp, first_unexp_sz, "none");
+	return true;
+}
+
+static void test_via_cleanup_mock(struct s_reader *rdr)
+{
+	if(reader_viaccess.card_done)
+	{
+		reader_viaccess.card_done(rdr);
+	}
+	NULLFREE(rdr->csystem_data);
+}
+
+static int test_via_init_e0_mock(struct s_reader *rdr, struct test_via_card *card,
+	const char *label, uint16_t number_ecm, const uint8_t raw_cw[16],
+	uint8_t e0_cw[16], uint8_t e0_swapped_cw[16])
+{
+	static const struct s_cardreader mock_crdr = {
+		.desc = "test-viaccess",
+		.card_write = test_via_card_write,
+	};
+	static const uint8_t raw_atr[ATR_MAX_SIZE] = {
+		0x3f, 0x77, 0x18, 0x00, 0x00, 0xc2, 0x14, 0x00, 0xc1, 0x68, 0x90, 0x00
+	};
+	static const uint8_t boxkey[4] = { 0x11, 0x22, 0x33, 0x44 };
+	uint8_t des_key[16];
+	ATR atr;
+
+	hex_decode("133457799bbcdff10e329232ea6d0d73", des_key, 16);
+
+	memset(rdr, 0, sizeof(*rdr));
+	memset(card, 0, sizeof(*card));
+	snprintf(rdr->label, sizeof(rdr->label), "%s", label);
+	rdr->crdr = &mock_crdr;
+	rdr->crdr_data = card;
+	memcpy(rdr->boxkey, boxkey, sizeof(boxkey));
+	rdr->boxkey_length = sizeof(boxkey);
+	memcpy(rdr->des_key, des_key, sizeof(des_key));
+	rdr->des_key_length = sizeof(des_key);
+	card->number_ecm = number_ecm;
+	memcpy(card->cw, raw_cw, 16);
+
+	if(ATR_InitFromArray(&atr, raw_atr, 12) != ATR_OK ||
+	   reader_viaccess.card_init(rdr, &atr) != OK)
+	{
+		test_failf("viaccess multi-candidate (%s): card_init failed", label);
+		test_via_cleanup_mock(rdr);
+		return 1;
+	}
+
+	card->skip_info_issuers = true;
+	if(reader_viaccess.card_info(rdr) != OK || rdr->initCA28 != 1 || test_via_schedules_zero(rdr))
+	{
+		test_failf("viaccess multi-candidate (%s): card_info failed to initialize E0/CA 28", label);
+		test_via_cleanup_mock(rdr);
+		return 1;
+	}
+
+	memcpy(e0_cw, raw_cw, 16);
+	test_via_apply_3des(rdr, e0_cw);
+	memcpy(e0_swapped_cw, e0_cw + 4, 4);      memcpy(e0_swapped_cw + 4, e0_cw, 4);
+	memcpy(e0_swapped_cw + 8, e0_cw + 12, 4); memcpy(e0_swapped_cw + 12, e0_cw + 8, 4);
+	return 0;
+}
+
+static int run_viaccess_multicand_tests(void)
+{
+	int failures = 0;
+	uint8_t raw_cw[16], e0_cw[16], e0_swapped_cw[16];
+	uint8_t pair[TEST_VIA_LONG_PAIR_PAYLOAD_LEN];
+	struct s_reader rdr;
+	struct test_via_card card;
+	struct s_ecm_answer ea;
+	uint8_t mode;
+
+	hex_decode("00112233445566778899aabbccddeeff", raw_cw, 16);
+
+	/* Test 1: Complete 256-byte ECM (4-byte header + 252-byte payload) with two 124-byte candidates */
+	{
+		static const uint8_t cand_markers[2] = { 0xA1, 0x5B };
+		size_t pair_len = test_via_build_full_pair(pair, 0x0567, cand_markers[0], cand_markers[1]);
+		if(pair_len != sizeof(pair))
+		{
+			test_failf("viaccess 256-byte pair builder produced %zu bytes, expected %zu",
+				pair_len, sizeof(pair));
+			return 1;
+		}
+
+		if(test_via_init_e0_mock(&rdr, &card, "test-via-mc1", 0x0567, raw_cw, e0_cw, e0_swapped_cw) != 0)
+		{
+			return 1;
+		}
+
+		for(mode = 0; mode < 2; mode++)
+		{
+			const uint8_t *exp_slice = (mode == 0) ? (pair + 2 + 9) : (pair + 2 + TEST_VIA_LONG_CAND_BODY_LEN + 2 + 9);
+			const uint8_t *other_slice = (mode == 0) ? (pair + 2 + TEST_VIA_LONG_CAND_BODY_LEN + 2 + 9) : (pair + 2 + 9);
+			const uint8_t *exp_cw = (mode == 0) ? e0_cw : e0_swapped_cw;
+			uint8_t exp_marker = cand_markers[mode];
+			uint8_t other_marker = cand_markers[mode ^ 1];
+			int exp_prov = (mode == 0) ? 1 : 0;
+			int exp_total = exp_prov + 2;
+			struct test_via_counts before, after, d;
+			char first_unexp[64];
+			bool trace_ok;
+			int32_t rc;
+
+			reader_set_ecmending(&rdr, mode);
+			test_via_prepare_capture(&card);
+			before = test_via_snapshot_counts(&card);
+			rc = test_via_run_ecm(&rdr, pair, pair_len, &ea);
+			after = test_via_snapshot_counts(&card);
+			d = test_via_diff_counts(&after, &before);
+			trace_ok = test_via_trace_matches_expected(&card, exp_prov == 1, first_unexp, sizeof(first_unexp));
+
+			if(rc != OK || memcmp(ea.cw, exp_cw, 16) != 0)
+			{
+				test_failf("viaccess 256-byte ECM selector=%u: rc=%d (expected OK) or CW mismatch",
+					(unsigned int)mode, rc);
+				failures++;
+			}
+			if(ea.msglog[0] != '\0')
+			{
+				test_failf("viaccess 256-byte ECM selector=%u: unexpected stale msglog '%s'",
+					(unsigned int)mode, ea.msglog);
+				failures++;
+			}
+			if(card.ins88_len_error || card.trace_overflow)
+			{
+				test_failf("viaccess 256-byte ECM selector=%u: mock capture error (len_err=%d trace_ovf=%d)",
+					(unsigned int)mode, card.ins88_len_error ? 1 : 0, card.trace_overflow ? 1 : 0);
+				failures++;
+			}
+			if(d.prov_sel != exp_prov || d.geo != 0 || d.ins88 != 1 || d.c0 != 1 ||
+			   d.fac != 0 || d.other != 0 || d.total != exp_total || !trace_ok)
+			{
+				test_failf("viaccess 256-byte ECM selector=%u: counts prov=%d(exp %d) geo=%d(exp 0) "
+					"ins88=%d(exp 1) c0=%d(exp 1) fac=%d(exp 0) other=%d(exp 0) total=%d(exp %d) "
+					"first_unexpected=%s",
+					(unsigned int)mode, d.prov_sel, exp_prov, d.geo, d.ins88, d.c0,
+					d.fac, d.other, d.total, exp_total, first_unexp);
+				failures++;
+			}
+			if(card.last_ins88_p3 != TEST_VIA_LONG_CAND_SUBMIT_LEN ||
+			   card.last_ins88_len != 5 + TEST_VIA_LONG_CAND_SUBMIT_LEN ||
+			   card.last_ins88_payload_len != TEST_VIA_LONG_CAND_SUBMIT_LEN)
+			{
+				test_failf("viaccess 256-byte ECM selector=%u: length mismatch hdr_p3=%u cb_len=%d payload_len=%zu (expected %d/%d/%d)",
+					(unsigned int)mode, (unsigned int)card.last_ins88_p3, card.last_ins88_len,
+					card.last_ins88_payload_len, TEST_VIA_LONG_CAND_SUBMIT_LEN,
+					5 + TEST_VIA_LONG_CAND_SUBMIT_LEN, TEST_VIA_LONG_CAND_SUBMIT_LEN);
+				failures++;
+			}
+			else if(card.last_ins88_payload[0] != 0xDE || card.last_ins88_payload[1] != 0x04 ||
+			        card.last_ins88_payload[TEST_VIA_LONG_CAND_SUBMIT_LEN - 10] != 0xF0 ||
+			        card.last_ins88_payload[TEST_VIA_LONG_CAND_SUBMIT_LEN - 9] != 0x08 ||
+			        card.last_ins88_payload[2] != exp_marker ||
+			        card.last_ins88_payload[2] == other_marker ||
+			        card.last_ins88_payload[TEST_VIA_LONG_CAND_SUBMIT_LEN - 8] != (uint8_t)(exp_marker ^ 0xC0) ||
+			        memcmp(card.last_ins88_payload, exp_slice, TEST_VIA_LONG_CAND_SUBMIT_LEN) != 0 ||
+			        memcmp(card.last_ins88_payload, other_slice, TEST_VIA_LONG_CAND_SUBMIT_LEN) == 0)
+			{
+				test_failf("viaccess 256-byte ECM selector=%u: submitted 115-byte body did not match selected candidate slice",
+					(unsigned int)mode);
+				failures++;
+			}
+		}
+
+		test_via_cleanup_mock(&rdr);
+	}
+
+	/* Test 2: Successful repeated requests reuse provider cache and avoid extra card traffic */
+	for(mode = 0; mode < 2; mode++)
+	{
+		unsigned int req;
+
+		if(test_via_init_e0_mock(&rdr, &card, "test-via-mc2", 0x0567, raw_cw, e0_cw, e0_swapped_cw) != 0)
+		{
+			failures++;
+			continue;
+		}
+		reader_set_ecmending(&rdr, mode);
+
+		for(req = 1; req <= 3; req++)
+		{
+			uint8_t m0 = (uint8_t)(0x10 + req * 0x11);
+			uint8_t m1 = (uint8_t)(0x80 + req * 0x11);
+			size_t pair_len = test_via_build_full_pair(pair, 0x0567, m0, m1);
+			const uint8_t *exp_slice = (mode == 0) ? (pair + 2 + 9) : (pair + 2 + TEST_VIA_LONG_CAND_BODY_LEN + 2 + 9);
+			const uint8_t *exp_cw = (mode == 0) ? e0_cw : e0_swapped_cw;
+			uint8_t exp_marker = (mode == 0) ? m0 : m1;
+			int exp_prov = (req == 1) ? 1 : 0;
+			int exp_total = (req == 1) ? 3 : 2;
+			struct test_via_counts before, after, d;
+			char first_unexp[64];
+			bool trace_ok;
+			int32_t rc;
+
+			if(pair_len != sizeof(pair))
+			{
+				test_failf("viaccess traffic req=%u selector=%u: pair builder produced %zu bytes, expected %zu",
+					req, (unsigned int)mode, pair_len, sizeof(pair));
+				failures++;
+				continue;
+			}
+
+			test_via_prepare_capture(&card);
+			before = test_via_snapshot_counts(&card);
+			rc = test_via_run_ecm(&rdr, pair, pair_len, &ea);
+			after = test_via_snapshot_counts(&card);
+			d = test_via_diff_counts(&after, &before);
+			trace_ok = test_via_trace_matches_expected(&card, req == 1, first_unexp, sizeof(first_unexp));
+
+			if(rc != OK || memcmp(ea.cw, exp_cw, 16) != 0 || ea.msglog[0] != '\0')
+			{
+				test_failf("viaccess traffic req=%u selector=%u: rc=%d (expected OK), CW mismatch, or stale msglog",
+					req, (unsigned int)mode, rc);
+				failures++;
+			}
+			if(card.ins88_len_error || card.trace_overflow ||
+			   d.prov_sel != exp_prov || d.geo != 0 || d.ins88 != 1 || d.c0 != 1 ||
+			   d.fac != 0 || d.other != 0 || d.total != exp_total || !trace_ok)
+			{
+				test_failf("viaccess traffic req=%u selector=%u: "
+					"expected [prov=%d geo=0 ins88=1 c0=1 fac=0 other=0 total=%d] "
+					"got [prov=%d geo=%d ins88=%d c0=%d fac=%d other=%d total=%d] "
+					"first_unexpected=%s",
+					req, (unsigned int)mode, exp_prov, exp_total,
+					d.prov_sel, d.geo, d.ins88, d.c0, d.fac, d.other, d.total,
+					first_unexp);
+				failures++;
+			}
+			if(card.last_ins88_p3 != TEST_VIA_LONG_CAND_SUBMIT_LEN ||
+			   card.last_ins88_len != 5 + TEST_VIA_LONG_CAND_SUBMIT_LEN ||
+			   card.last_ins88_payload_len != TEST_VIA_LONG_CAND_SUBMIT_LEN ||
+			   card.last_ins88_payload[2] != exp_marker ||
+			   card.last_ins88_payload[TEST_VIA_LONG_CAND_SUBMIT_LEN - 8] != (uint8_t)(exp_marker ^ 0xC0) ||
+			   memcmp(card.last_ins88_payload, exp_slice, TEST_VIA_LONG_CAND_SUBMIT_LEN) != 0)
+			{
+				test_failf("viaccess traffic req=%u selector=%u: new marker %02X did not reach mock intact",
+					req, (unsigned int)mode, (unsigned int)exp_marker);
+				failures++;
+			}
+		}
+
+		test_via_cleanup_mock(&rdr);
+	}
+
+	return failures;
+}
+
+static int run_viaccess_cache_edge_tests(void)
+{
+	static const struct s_cardreader mock_crdr = {
+		.desc = "test-viaccess",
+		.card_write = test_via_card_write,
+	};
+	static const uint8_t raw_atr[ATR_MAX_SIZE] = {
+		0x3f, 0x77, 0x18, 0x00, 0x00, 0xc2, 0x14, 0x00, 0xc1, 0x68, 0x90, 0x00
+	};
+	int failures = 0;
+	struct s_reader rdr;
+	struct test_via_card card;
+	ATR atr;
+	struct s_ecm_answer ea;
+	uint8_t raw_cw[16];
+
+	hex_decode("00112233445566778899aabbccddeeff", raw_cw, 16);
+
+	/* 1. Provider 000000 must still trigger initial CA A4, reuse cache, and re-select after rejection */
+	{
+		uint8_t ecm0[5 + 18] = { 0 };
+		ecm0[0] = 0x90; ecm0[1] = 0x03; ecm0[2] = 0x00; ecm0[3] = 0x00; ecm0[4] = 0x09;
+		ecm0[5] = 0xEA; ecm0[6] = 0x10;
+
+		memset(&rdr, 0, sizeof(rdr));
+		memset(&card, 0, sizeof(card));
+		snprintf(rdr.label, sizeof(rdr.label), "test-via-p0");
+		rdr.crdr = &mock_crdr;
+		rdr.crdr_data = &card;
+		card.use_prov0 = true;
+		memcpy(card.cw, raw_cw, 16);
+
+		if(ATR_InitFromArray(&atr, raw_atr, 12) != ATR_OK ||
+		   reader_viaccess.card_init(&rdr, &atr) != OK)
+		{
+			test_failf("viaccess cache edge: card_init failed for provider 000000");
+			test_via_cleanup_mock(&rdr);
+			return 1;
+		}
+
+		if(test_via_run_ecm(&rdr, ecm0, sizeof(ecm0), &ea) != OK ||
+		   card.prov_sel_calls != 1 || memcmp(ea.cw, raw_cw, 16) != 0)
+			{ test_failf("viaccess cache edge: provider 000000 first ECM missed CA A4 (prov_sel=%d)", card.prov_sel_calls); failures++; }
+
+		if(test_via_run_ecm(&rdr, ecm0, sizeof(ecm0), &ea) != OK || card.prov_sel_calls != 1)
+			{ test_failf("viaccess cache edge: provider 000000 second ECM did not reuse cache (prov_sel=%d)", card.prov_sel_calls); failures++; }
+
+		card.c0_calls = 0;
+		card.fail_first_c0 = 1;
+		if(test_via_run_ecm(&rdr, ecm0, sizeof(ecm0), &ea) != ERROR)
+			{ test_failf("viaccess cache edge: expected rejected ECM for provider 000000"); failures++; }
+		card.fail_first_c0 = 0;
+
+		if(test_via_run_ecm(&rdr, ecm0, sizeof(ecm0), &ea) != OK || card.prov_sel_calls != 2)
+			{ test_failf("viaccess cache edge: provider 000000 did not re-select after rejection (prov_sel=%d)", card.prov_sel_calls); failures++; }
+
+		test_via_cleanup_mock(&rdr);
+	}
+
+	/* 2. Geo cache (CA F8) hit/miss, geo_keynr change, and insf8 transport-error full reset */
+	/* 3. Short ECM key #1 does not trigger SubECM CW swap */
+	/* 4. D2 pre-AES 0b/0f without EA 10 */
+	{
+		memset(&rdr, 0, sizeof(rdr));
+		memset(&card, 0, sizeof(card));
+		snprintf(rdr.label, sizeof(rdr.label), "test-via-geo");
+		rdr.crdr = &mock_crdr;
+		rdr.crdr_data = &card;
+		memcpy(card.cw, raw_cw, 16);
+
+		if(ATR_InitFromArray(&atr, raw_atr, 12) != ATR_OK ||
+		   reader_viaccess.card_init(&rdr, &atr) != OK)
+		{
+			test_failf("viaccess cache edge: card_init failed for geo/D2 tests");
+			test_via_cleanup_mock(&rdr);
+			return failures + 1;
+		}
+
+		uint8_t geo_ecm[5 + 4 + 18] = { 0 };
+		geo_ecm[0] = 0x90; geo_ecm[1] = 0x03; geo_ecm[2] = 0x03; geo_ecm[3] = 0x0b; geo_ecm[4] = 0x09;
+		geo_ecm[5] = 0x9F; geo_ecm[6] = 0x02; geo_ecm[7] = 0x11; geo_ecm[8] = 0x22;
+		geo_ecm[9] = 0xEA; geo_ecm[10] = 0x10;
+
+		if(test_via_run_ecm(&rdr, geo_ecm, sizeof(geo_ecm), &ea) != OK ||
+		   card.prov_sel_calls != 1 || card.geo_calls != 1)
+			{ test_failf("viaccess cache edge: initial geo ECM prov=%d geo=%d", card.prov_sel_calls, card.geo_calls); failures++; }
+
+		/* Same geo + same keynr -> cache hit */
+		if(test_via_run_ecm(&rdr, geo_ecm, sizeof(geo_ecm), &ea) != OK ||
+		   card.prov_sel_calls != 1 || card.geo_calls != 1)
+			{ test_failf("viaccess cache edge: identical geo ECM missed cache (prov=%d geo=%d)", card.prov_sel_calls, card.geo_calls); failures++; }
+
+		/* Same geo + different keynr -> re-sends CA F8 only */
+		geo_ecm[4] = 0x08;
+		if(test_via_run_ecm(&rdr, geo_ecm, sizeof(geo_ecm), &ea) != OK ||
+		   card.prov_sel_calls != 1 || card.geo_calls != 2)
+			{ test_failf("viaccess cache edge: keynr change did not refresh CA F8 (prov=%d geo=%d)", card.prov_sel_calls, card.geo_calls); failures++; }
+
+		/* Transport error on CA F8 must clear provid_valid too */
+		geo_ecm[8] = 0x33;
+		card.fail_insf8 = true;
+		if(test_via_run_ecm(&rdr, geo_ecm, sizeof(geo_ecm), &ea) != ERROR)
+			{ test_failf("viaccess cache edge: insf8 transport error did not return ERROR"); failures++; }
+		card.fail_insf8 = false;
+		if(test_via_run_ecm(&rdr, geo_ecm, sizeof(geo_ecm), &ea) != OK ||
+		   card.prov_sel_calls != 2 || card.geo_calls != 4)
+			{ test_failf("viaccess cache edge: insf8 error did not reset full cache (prov=%d geo=%d)", card.prov_sel_calls, card.geo_calls); failures++; }
+
+		/* Short ECM with key #1 must NOT swap CW */
+		uint8_t short_k1[5 + 18] = { 0 };
+		short_k1[0] = 0x90; short_k1[1] = 0x03; short_k1[2] = 0x03; short_k1[3] = 0x0b; short_k1[4] = 0x01;
+		short_k1[5] = 0xEA; short_k1[6] = 0x10;
+		if(test_via_run_ecm(&rdr, short_k1, sizeof(short_k1), &ea) != OK || memcmp(ea.cw, raw_cw, 16) != 0)
+			{ test_failf("viaccess cache edge: short ECM with key #1 unexpectedly swapped CW"); failures++; }
+
+		/* D2 0x0b without EA 10: allowed when no transform runs (no aes_list or FF dummy key), rejected when real key or 0x0f */
+		uint8_t d2_0b_no_ea[4 + 5 + 10] = { 0 };
+		d2_0b_no_ea[0] = 0xD2; d2_0b_no_ea[1] = 0x02; d2_0b_no_ea[2] = 0x0b; d2_0b_no_ea[3] = 0x02;
+		d2_0b_no_ea[4] = 0x90; d2_0b_no_ea[5] = 0x03; d2_0b_no_ea[6] = 0x03; d2_0b_no_ea[7] = 0x0b; d2_0b_no_ea[8] = 0x09;
+		d2_0b_no_ea[9] = 0xF0; d2_0b_no_ea[10] = 0x08;
+
+		/* No aes_list: reaches card, preserves Missing AES key msglog */
+		if(test_via_run_ecm(&rdr, d2_0b_no_ea, sizeof(d2_0b_no_ea), &ea) != OK ||
+		   strstr(ea.msglog, "Missing AES key") == NULL)
+			{ test_failf("viaccess cache edge: D2 0b without EA 10 and no aes_list failed"); failures++; }
+
+		/* FF dummy key (card decrypts itself): reaches card cleanly */
+		uint8_t dummy_ff[16];
+		memset(dummy_ff, 0xFF, sizeof(dummy_ff));
+		add_aes_entry(&rdr.aes_list, 0x0500, 0x030B00, 2, dummy_ff);
+		if(test_via_run_ecm(&rdr, d2_0b_no_ea, sizeof(d2_0b_no_ea), &ea) != OK || ea.msglog[0] != '\0')
+			{ test_failf("viaccess cache edge: D2 0b without EA 10 and FF dummy key failed"); failures++; }
+		aes_clear_entries(&rdr.aes_list);
+
+		/* Real AES key: rejected before CA 88 with msglog set */
+		uint8_t real_aes[16];
+		hex_decode("00112233445566778899aabbccddeeff", real_aes, 16);
+		add_aes_entry(&rdr.aes_list, 0x0500, 0x030B00, 2, real_aes);
+		int prev_ins88 = card.ins88_calls;
+		if(test_via_run_ecm(&rdr, d2_0b_no_ea, sizeof(d2_0b_no_ea), &ea) != ERROR ||
+		   card.ins88_calls != prev_ins88 || strstr(ea.msglog, "missing EA/10") == NULL)
+			{ test_failf("viaccess cache edge: D2 0b without EA 10 and real key not rejected cleanly"); failures++; }
+
+		/* D2 0x0f without EA 10: always rejected before CA 88 with msglog set */
+		d2_0b_no_ea[2] = 0x0f;
+		prev_ins88 = card.ins88_calls;
+		if(test_via_run_ecm(&rdr, d2_0b_no_ea, sizeof(d2_0b_no_ea), &ea) != ERROR ||
+		   card.ins88_calls != prev_ins88 || strstr(ea.msglog, "missing EA/10") == NULL)
+			{ test_failf("viaccess cache edge: D2 0f without EA 10 not rejected cleanly"); failures++; }
+
+		aes_clear_entries(&rdr.aes_list);
+		test_via_cleanup_mock(&rdr);
+	}
+
+	/* 5. Deferred number_ecm refresh: fallback candidate must still run even if FAC would fail */
+	{
+		uint8_t sub1[9 + 18], sub2[9 + 18], multi[2 + sizeof(sub1) + 2 + sizeof(sub2)];
+		test_via_build_long_sub(sub1, 0x0567, 0x00);
+		test_via_build_long_sub(sub2, 0x0567, 0xFF);
+		size_t pos = 0;
+		multi[pos++] = 0x80; multi[pos++] = (uint8_t)sizeof(sub1);
+		memcpy(multi + pos, sub1, sizeof(sub1)); pos += sizeof(sub1);
+		multi[pos++] = 0x80; multi[pos++] = (uint8_t)sizeof(sub2);
+		memcpy(multi + pos, sub2, sizeof(sub2)); pos += sizeof(sub2);
+
+		memset(&rdr, 0, sizeof(rdr));
+		memset(&card, 0, sizeof(card));
+		snprintf(rdr.label, sizeof(rdr.label), "test-via-defer");
+		rdr.crdr = &mock_crdr;
+		rdr.crdr_data = &card;
+		card.number_ecm = 0x0567;
+		memcpy(card.cw, raw_cw, 16);
+
+		if(ATR_InitFromArray(&atr, raw_atr, 12) != ATR_OK ||
+		   reader_viaccess.card_init(&rdr, &atr) != OK)
+		{
+			test_failf("viaccess cache edge: card_init failed for deferred refresh test");
+			test_via_cleanup_mock(&rdr);
+			return failures + 1;
+		}
+		card.skip_info_issuers = true;
+		if(reader_viaccess.card_info(&rdr) != OK)
+		{
+			test_failf("viaccess cache edge: card_info failed for deferred refresh test");
+			test_via_cleanup_mock(&rdr);
+			return failures + 1;
+		}
+
+		card.fac_calls = 0;
+		card.ins88_calls = 0;
+		card.c0_calls = 0;
+		card.fail_first_c0 = 1;
+		card.fail_fac = true;
+		if(test_via_run_ecm(&rdr, multi, pos, &ea) != OK ||
+		   card.ins88_calls != 2 || card.fac_calls != 0 || memcmp(ea.cw, raw_cw, 16) != 0)
+		{
+			test_failf("viaccess cache edge: deferred refresh failed fallback (ins88=%d fac=%d)",
+				card.ins88_calls, card.fac_calls);
+			failures++;
+		}
+
+		/* 6. All eligible candidates rejected -> post-loop refresh + single retry succeeds, re-arming cooldown */
+		{
+			uint8_t rot1[9 + 18], rot2[9 + 18], rot_multi[2 + sizeof(rot1) + 2 + sizeof(rot2)];
+			test_via_build_long_sub(rot1, 0x0567, 0x00);
+			test_via_build_long_sub(rot2, 0x0568, 0x00);
+			size_t rpos = 0;
+			rot_multi[rpos++] = 0x80; rot_multi[rpos++] = (uint8_t)sizeof(rot1);
+			memcpy(rot_multi + rpos, rot1, sizeof(rot1)); rpos += sizeof(rot1);
+			rot_multi[rpos++] = 0x80; rot_multi[rpos++] = (uint8_t)sizeof(rot2);
+			memcpy(rot_multi + rpos, rot2, sizeof(rot2)); rpos += sizeof(rot2);
+
+			card.fail_fac = false;
+			card.number_ecm = 0x0568; /* card rotated after init */
+			card.fac_calls = 0;
+			card.ins88_calls = 0;
+			card.c0_calls = 0;
+			card.fail_first_c0 = 1;
+			if(test_via_run_ecm(&rdr, rot_multi, rpos, &ea) != OK ||
+			   card.fac_calls != 1 || card.ins88_calls != 2 ||
+			   ea.msglog[0] != '\0' || memcmp(ea.cw, raw_cw, 16) != 0)
+			{
+				test_failf("viaccess cache edge: post-rejection refresh+retry failed (fac=%d ins88=%d msg='%s')",
+					card.fac_calls, card.ins88_calls, ea.msglog);
+				failures++;
+			}
+
+			/* Cooldown must now be active again: mismatched ECM must not query FAC */
+			uint8_t mism[9 + 18];
+			test_via_build_long_sub(mism, 0x0569, 0x00);
+			card.fail_first_c0 = 0;
+			if(test_via_run_ecm(&rdr, mism, sizeof(mism), &ea) != ERROR || card.fac_calls != 1)
+			{
+				test_failf("viaccess cache edge: cooldown did not re-arm after refresh (fac=%d)", card.fac_calls);
+				failures++;
+			}
+		}
+
+		/* 7. Skipped candidate followed by trailing 00 00 -> refresh + retry succeeds */
+		{
+			uint8_t pad_sub[9 + 18], pad_ecm[2 + sizeof(pad_sub) + 2];
+			test_via_build_long_sub(pad_sub, 0x0569, 0x00);
+			pad_ecm[0] = 0x80; pad_ecm[1] = (uint8_t)sizeof(pad_sub);
+			memcpy(pad_ecm + 2, pad_sub, sizeof(pad_sub));
+			pad_ecm[2 + sizeof(pad_sub)] = 0x00;
+			pad_ecm[3 + sizeof(pad_sub)] = 0x00;
+
+			if(reader_viaccess.card_info(&rdr) != OK)
+				{ test_failf("viaccess cache edge: card_info failed before trailing-00 refresh test"); failures++; }
+			card.number_ecm = 0x0569;
+			card.fac_calls = 0;
+			card.ins88_calls = 0;
+			card.c0_calls = 0;
+			card.fail_first_c0 = 0;
+			if(test_via_run_ecm(&rdr, pad_ecm, sizeof(pad_ecm), &ea) != OK ||
+			   card.fac_calls != 1 || card.ins88_calls != 1 || memcmp(ea.cw, raw_cw, 16) != 0)
+			{
+				test_failf("viaccess cache edge: trailing-00 refresh+retry failed (fac=%d ins88=%d)",
+					card.fac_calls, card.ins88_calls);
+				failures++;
+			}
+		}
+
+		/* 8. Mid-ECM ecmending mutation must not affect remaining candidates in the same request */
+		{
+			uint8_t snap1[9 + 18], snap2[9 + 18], snap_multi[2 + sizeof(snap1) + 2 + sizeof(snap2)];
+			test_via_build_long_sub(snap1, 0x0569, 0x00);
+			test_via_build_long_sub(snap2, 0x0569, 0x00);
+			size_t spos = 0;
+			snap_multi[spos++] = 0x80; snap_multi[spos++] = (uint8_t)sizeof(snap1);
+			memcpy(snap_multi + spos, snap1, sizeof(snap1)); spos += sizeof(snap1);
+			snap_multi[spos++] = 0x80; snap_multi[spos++] = (uint8_t)sizeof(snap2);
+			memcpy(snap_multi + spos, snap2, sizeof(snap2)); spos += sizeof(snap2);
+
+			reader_set_ecmending(&rdr, 0);
+			card.ins88_calls = 0;
+			card.c0_calls = 0;
+			card.fail_first_c0 = 1;
+			card.mutate_ecmending_on_c0 = 2; /* flip to 1 on first C0 rejection */
+			if(test_via_run_ecm(&rdr, snap_multi, spos, &ea) != OK ||
+			   card.ins88_calls != 2 || reader_get_ecmending(&rdr) != 1 ||
+			   memcmp(ea.cw, raw_cw, 16) != 0)
+			{
+				test_failf("viaccess cache edge: mid-ECM ecmending mutation broke snapshot (ins88=%d end=%u)",
+					card.ins88_calls, reader_get_ecmending(&rdr));
+				failures++;
+			}
+			card.mutate_ecmending_on_c0 = 0;
+
+			/* Also verify the snapshot is retained across an ECM-number refresh retry */
+			uint8_t rsnap1[9 + 18], rsnap2[9 + 18], rsnap_multi[2 + sizeof(rsnap1) + 2 + sizeof(rsnap2)];
+			test_via_build_long_sub(rsnap1, 0x0569, 0x00);
+			test_via_build_long_sub(rsnap2, 0x056B, 0x00);
+			size_t rspos = 0;
+			rsnap_multi[rspos++] = 0x80; rsnap_multi[rspos++] = (uint8_t)sizeof(rsnap1);
+			memcpy(rsnap_multi + rspos, rsnap1, sizeof(rsnap1)); rspos += sizeof(rsnap1);
+			rsnap_multi[rspos++] = 0x80; rsnap_multi[rspos++] = (uint8_t)sizeof(rsnap2);
+			memcpy(rsnap_multi + rspos, rsnap2, sizeof(rsnap2)); rspos += sizeof(rsnap2);
+
+			if(reader_viaccess.card_info(&rdr) != OK)
+				{ test_failf("viaccess cache edge: card_info failed before retry-snapshot test"); failures++; }
+			reader_set_ecmending(&rdr, 0);
+			card.number_ecm = 0x056B;
+			card.fac_calls = 0;
+			card.ins88_calls = 0;
+			card.c0_calls = 0;
+			card.fail_first_c0 = 1;
+			card.mutate_ecmending_on_c0 = 2;
+			if(test_via_run_ecm(&rdr, rsnap_multi, rspos, &ea) != OK ||
+			   card.fac_calls != 1 || card.ins88_calls != 2 || reader_get_ecmending(&rdr) != 1 ||
+			   memcmp(ea.cw, raw_cw, 16) != 0)
+			{
+				test_failf("viaccess cache edge: retry did not retain snapshotted ecmending (fac=%d ins88=%d end=%u)",
+					card.fac_calls, card.ins88_calls, reader_get_ecmending(&rdr));
+				failures++;
+			}
+			card.mutate_ecmending_on_c0 = 0;
+			reader_set_ecmending(&rdr, 0);
+		}
+
+		/* 9. Direct viaccess_do_emm: encrypted CA 1C status codes and 98 00 unconditional refresh */
+		{
+			EMM_PACKET ep;
+			static const uint8_t emm_payload[] = {
+				0x90, 0x03, 0x03, 0x0b, 0x09,
+				0x92, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+				0x81, 0x02, 0xaa, 0xbb,
+				0xf0, 0x08, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+			};
+			memset(&ep, 0, sizeof(ep));
+			ep.type = GLOBAL;
+			ep.emm[0] = 0x8a;
+			ep.emm[1] = 0x70;
+			ep.emm[2] = (uint8_t)sizeof(emm_payload);
+			memcpy(ep.emm + 3, emm_payload, sizeof(emm_payload));
+			ep.emmlen = (int16_t)(3 + sizeof(emm_payload));
+
+			/* 90 00 -> written (1) */
+			card.emm_sw1 = 0x90; card.emm_sw2 = 0x00;
+			if(reader_viaccess.do_emm(&rdr, &ep) != 1)
+				{ test_failf("viaccess EMM: CA 1C 90 00 did not return 1"); failures++; }
+
+			/* 90 40 -> skipped (2) */
+			card.emm_sw1 = 0x90; card.emm_sw2 = 0x40;
+			if(reader_viaccess.do_emm(&rdr, &ep) != 2)
+				{ test_failf("viaccess EMM: CA 1C 90 40 did not return 2 (skipped)"); failures++; }
+
+			/* 90 02 -> error (0) */
+			card.emm_sw1 = 0x90; card.emm_sw2 = 0x02;
+			if(reader_viaccess.do_emm(&rdr, &ep) != 0)
+				{ test_failf("viaccess EMM: CA 1C 90 02 did not return 0 (error)"); failures++; }
+
+			/* 98 00 -> written (1) + unconditional number_ecm refresh even during cooldown */
+			card.number_ecm = 0x056A;
+			card.fac_calls = 0;
+			card.emm_sw1 = 0x98; card.emm_sw2 = 0x00;
+			if(reader_viaccess.do_emm(&rdr, &ep) != 1 || card.fac_calls != 1)
+				{ test_failf("viaccess EMM: CA 1C 98 00 did not refresh number_ecm (fac=%d)", card.fac_calls); failures++; }
+
+			/* Next ECM with new number_ecm 0x056A succeeds immediately */
+			uint8_t new_sub[9 + 18];
+			test_via_build_long_sub(new_sub, 0x056A, 0x00);
+			card.c0_calls = 0;
+			card.fail_first_c0 = 0;
+			if(test_via_run_ecm(&rdr, new_sub, sizeof(new_sub), &ea) != OK || memcmp(ea.cw, raw_cw, 16) != 0)
+				{ test_failf("viaccess EMM: ECM with refreshed number_ecm 0x056A failed"); failures++; }
+		}
+
+		test_via_cleanup_mock(&rdr);
+	}
+
+	/* 10. Direct viaccess_do_emm with provider 000000 selects via CA A4 */
+	{
+		EMM_PACKET ep;
+		static const uint8_t emm_p0[] = {
+			0x90, 0x03, 0x00, 0x00, 0x09,
+			0x92, 0x08, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+			0x81, 0x02, 0xaa, 0xbb,
+			0xf0, 0x08, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+		};
+		memset(&rdr, 0, sizeof(rdr));
+		memset(&card, 0, sizeof(card));
+		snprintf(rdr.label, sizeof(rdr.label), "test-via-emmp0");
+		rdr.crdr = &mock_crdr;
+		rdr.crdr_data = &card;
+		card.use_prov0 = true;
+		card.emm_sw1 = 0x90; card.emm_sw2 = 0x00;
+
+		if(ATR_InitFromArray(&atr, raw_atr, 12) != ATR_OK ||
+		   reader_viaccess.card_init(&rdr, &atr) != OK)
+		{
+			test_failf("viaccess cache edge: card_init failed for provider 000000 EMM test");
+			test_via_cleanup_mock(&rdr);
+			return failures + 1;
+		}
+		memset(&ep, 0, sizeof(ep));
+		ep.type = GLOBAL;
+		ep.emm[0] = 0x8a; ep.emm[1] = 0x70; ep.emm[2] = (uint8_t)sizeof(emm_p0);
+		memcpy(ep.emm + 3, emm_p0, sizeof(emm_p0));
+		ep.emmlen = (int16_t)(3 + sizeof(emm_p0));
+		if(reader_viaccess.do_emm(&rdr, &ep) != 1 || card.prov_sel_calls != 1)
+		{
+			test_failf("viaccess EMM: provider 000000 did not select via CA A4 (prov_sel=%d)", card.prov_sel_calls);
+			failures++;
+		}
+		test_via_cleanup_mock(&rdr);
+	}
+
+	return failures;
+}
+#endif
 #endif
 
 /* ========================================================================= */
@@ -6134,6 +7777,13 @@ int run_all_tests(void)
 	failures += run_suite("crypto: AES (ECB/CBC/Ctx/API)", run_aes_tests);
 #ifdef READER_VIACCESS
 	failures += run_suite("crypto: AES key list",          run_aes_key_list_tests);
+#ifdef WITH_CARDREADER
+	failures += run_suite("reader: Viaccess Nano 98",      run_viaccess_nano98_tests);
+	failures += run_suite("reader: Viaccess ecmending",    run_viaccess_ecmending_tests);
+	failures += run_suite("reader: Viaccess E0 reset",     run_viaccess_e0_reset_tests);
+	failures += run_suite("reader: Viaccess multi-candidate", run_viaccess_multicand_tests);
+	failures += run_suite("reader: Viaccess cache & edges", run_viaccess_cache_edge_tests);
+#endif
 #endif
 #ifdef TEST_HAS_DES
 	failures += run_suite("crypto: DES / 3DES",            run_des_tests);

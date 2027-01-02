@@ -7,24 +7,273 @@
 #include "oscam-emm.h"
 #include "reader-common.h"
 #include "cscrypt/des.h"
+#include "oscam-config.h"
 #include "oscam-work.h"
 
-typedef unsigned int uint;
-typedef unsigned char byte;
+#define VIACCESS_NUMBER_ECM_REFRESH_INTERVAL 60
+
+#define viaccess_log_dbg(reader, mask, fmt, ...) \
+	do { \
+		if(config_enabled(WITH_DEBUG) && ((mask) & cs_dblevel)) \
+			{ rdr_log_dbg((reader), (mask), fmt, ##__VA_ARGS__); } \
+	} while(0)
+
+#define viaccess_log_dump_dbg(reader, mask, buf, len, fmt, ...) \
+	do { \
+		if(config_enabled(WITH_DEBUG) && ((mask) & cs_dblevel)) \
+			{ rdr_log_dump_dbg((reader), (mask), (buf), (len), fmt, ##__VA_ARGS__); } \
+	} while(0)
+
+enum viaccess_ecm_num_result
+{
+	VIACCESS_ECM_NUM_TRANSPORT_ERR = 0,
+	VIACCESS_ECM_NUM_NO_USABLE,
+	VIACCESS_ECM_NUM_UNCHANGED,
+	VIACCESS_ECM_NUM_CHANGED,
+};
 
 struct geo_cache
 {
 	uint32_t provid;
+	bool provid_valid;
 	uint8_t geo[256];
 	uint8_t geo_len;
-	int32_t number_ecm;
+	uint8_t geo_keynr;
 };
 
 struct viaccess_data
 {
 	struct geo_cache last_geo;
+	int32_t number_ecm;
+	time_t number_ecm_checked;
 	uint8_t availkeys[CS_MAXPROV][16];
 };
+
+static time_t viaccess_monotonic_sec(void)
+{
+#ifdef CLOCK_MONOTONIC
+	struct timespec ts;
+	if(clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+	{
+		return ts.tv_sec;
+	}
+#endif
+	return cs_time();
+}
+
+static void viaccess_reset_geo_cache(struct s_reader *reader, const char *reason)
+{
+	struct viaccess_data *csystem_data = reader->csystem_data;
+	if(csystem_data->last_geo.provid_valid || csystem_data->last_geo.geo_len != 0)
+	{
+		viaccess_log_dbg(reader, D_READER,
+			"[viaccess-reader] geo cache reset (full): reason=\"%s\" provid=%06X geo_len=%u",
+			reason, csystem_data->last_geo.provid, (unsigned int)csystem_data->last_geo.geo_len);
+	}
+	csystem_data->last_geo.provid = 0;
+	csystem_data->last_geo.provid_valid = false;
+	csystem_data->last_geo.geo_len = 0;
+	csystem_data->last_geo.geo_keynr = 0;
+	csystem_data->last_geo.geo[0] = 0;
+}
+
+static bool viaccess_pre_aes_needs_cw(const struct s_reader *reader, uint32_t provid, int32_t keyid, int32_t nanoD2)
+{
+	if(nanoD2 == 0x0f || nanoD2 == 0x13)
+	{
+		return true;
+	}
+	if(nanoD2 != 0x0b || !reader->aes_list)
+	{
+		return false;
+	}
+
+	uint32_t ident = provid & 0xFFFFF0;
+	AES_KEY dummy;
+	const AES_ENTRY *cur;
+	memset(&dummy, 0, sizeof(dummy));
+	for(cur = reader->aes_list; cur; cur = cur->next)
+	{
+		if(cur->caid == 0x500 && cur->ident == ident && cur->keyid == keyid)
+		{
+			return memcmp(&cur->key, &dummy, sizeof(dummy)) != 0;
+		}
+	}
+	return false;
+}
+
+static void viaccess_reset_e0_state(struct s_reader *reader)
+{
+	reader->initCA28 = 0;
+	memset(reader->key_schedule1, 0, sizeof(reader->key_schedule1));
+	memset(reader->key_schedule2, 0, sizeof(reader->key_schedule2));
+}
+
+static void viaccess_card_done(struct s_reader *reader)
+{
+	viaccess_reset_e0_state(reader);
+}
+
+static int32_t viaccess_query_number_ecm(struct s_reader *reader, bool log_unchanged,
+	enum viaccess_ecm_num_result *result)
+{
+	def_resp;
+	static const uint8_t insFAC[] = { 0x87, 0x02, 0x00, 0x00, 0x03 }; // init FAC
+	static const uint8_t ins8702_data[] = { 0x00, 0x00, 0x11 };
+	static const uint8_t ins8704[] = { 0x87, 0x04, 0x00, 0x00, 0x07 };
+	static const uint8_t ins8706[] = { 0x87, 0x06, 0x00, 0x00, 0x04 };
+	struct viaccess_data *csystem_data = reader->csystem_data;
+	enum viaccess_ecm_num_result status = VIACCESS_ECM_NUM_NO_USABLE;
+
+	// Record attempt and invalidate cached provider/geo state before I/O so
+	// transport errors still respect the refresh cooldown and leave no stale cache.
+	csystem_data->number_ecm_checked = viaccess_monotonic_sec();
+	viaccess_reset_geo_cache(reader, "ECM-number query");
+
+	if(card_write(reader, insFAC, ins8702_data, cta_res, &cta_lr))
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8702 transport error");
+		if(result) { *result = VIACCESS_ECM_NUM_TRANSPORT_ERR; }
+		return ERROR;
+	}
+	if(cta_lr < 2)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8702 short response (len=%u)", (unsigned int)cta_lr);
+		goto done;
+	}
+	if(cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8702 unexpected status %02X %02X (len=%u)",
+			cta_res[cta_lr - 2], cta_res[cta_lr - 1], (unsigned int)cta_lr);
+		goto done;
+	}
+
+	if(card_write(reader, ins8704, NULL, cta_res, &cta_lr))
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8704 transport error");
+		if(result) { *result = VIACCESS_ECM_NUM_TRANSPORT_ERR; }
+		return ERROR;
+	}
+	if(cta_lr < 2)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8704 short response (len=%u)", (unsigned int)cta_lr);
+		goto done;
+	}
+	if(cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8704 unexpected status %02X %02X (len=%u)",
+			cta_res[cta_lr - 2], cta_res[cta_lr - 1], (unsigned int)cta_lr);
+		goto done;
+	}
+
+	if(card_write(reader, ins8706, NULL, cta_res, &cta_lr))
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8706 transport error");
+		if(result) { *result = VIACCESS_ECM_NUM_TRANSPORT_ERR; }
+		return ERROR;
+	}
+	if(cta_lr < 2)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8706 short response (len=%u)", (unsigned int)cta_lr);
+		goto done;
+	}
+	if(cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8706 unexpected status %02X %02X (len=%u)",
+			cta_res[cta_lr - 2], cta_res[cta_lr - 1], (unsigned int)cta_lr);
+		goto done;
+	}
+	if(cta_lr < 6)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query failed: ins8706 short response (len=%u, status=%02X %02X)",
+			(unsigned int)cta_lr, cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+		goto done;
+	}
+
+	// Ignore a 0 response so a transient empty reply does not clobber a
+	// previously valid positive ECM number and disable long-ECM filtering.
+	int32_t new_number_ecm = (cta_res[2] << 8) | cta_res[3];
+	if(new_number_ecm <= 0)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query ignored zero value (keeping card=%04X)",
+			(unsigned int)csystem_data->number_ecm);
+		goto done;
+	}
+
+	int32_t prev = csystem_data->number_ecm;
+	csystem_data->number_ecm = new_number_ecm;
+	if(prev != new_number_ecm)
+	{
+		status = VIACCESS_ECM_NUM_CHANGED;
+		if(!result)
+		{
+			viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query changed: old=%04X new=%04X",
+				(unsigned int)prev, (unsigned int)new_number_ecm);
+		}
+	}
+	else
+	{
+		status = VIACCESS_ECM_NUM_UNCHANGED;
+		if(!result)
+		{
+			viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number query unchanged: card=%04X",
+				(unsigned int)new_number_ecm);
+		}
+	}
+	if(log_unchanged || prev != new_number_ecm)
+	{
+		rdr_log(reader, "using ecm #%x for long viaccess ecm", csystem_data->number_ecm);
+	}
+
+done:
+	if(result) { *result = status; }
+	return OK;
+}
+
+static int32_t viaccess_maybe_refresh_number_ecm(struct s_reader *reader, bool *changed)
+{
+	struct viaccess_data *csystem_data = reader->csystem_data;
+	*changed = false;
+
+	if(csystem_data->number_ecm <= 0)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number refresh suppressed: no active card ECM number");
+		return OK;
+	}
+
+	time_t now = viaccess_monotonic_sec();
+	if(csystem_data->number_ecm_checked > 0
+		&& now >= csystem_data->number_ecm_checked
+		&& (now - csystem_data->number_ecm_checked) < VIACCESS_NUMBER_ECM_REFRESH_INTERVAL)
+	{
+		viaccess_log_dbg(reader, D_READER,
+			"[viaccess-reader] ECM-number refresh suppressed: cooldown active (remaining=%lds, card=%04X)",
+			(long)(VIACCESS_NUMBER_ECM_REFRESH_INTERVAL - (now - csystem_data->number_ecm_checked)),
+			(unsigned int)csystem_data->number_ecm);
+		return OK;
+	}
+
+	enum viaccess_ecm_num_result query_res = VIACCESS_ECM_NUM_NO_USABLE;
+	int32_t old_num = csystem_data->number_ecm;
+	if(viaccess_query_number_ecm(reader, false, &query_res) != OK)
+	{
+		return ERROR;
+	}
+
+	if(query_res == VIACCESS_ECM_NUM_CHANGED)
+	{
+		*changed = true;
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number refresh changed: old=%04X new=%04X",
+			(unsigned int)old_num, (unsigned int)csystem_data->number_ecm);
+	}
+	else if(query_res == VIACCESS_ECM_NUM_UNCHANGED)
+	{
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] ECM-number refresh unchanged: card=%04X",
+			(unsigned int)csystem_data->number_ecm);
+	}
+
+	return OK;
+}
 
 struct via_date
 {
@@ -34,20 +283,6 @@ struct via_date
 	uint16_t day_e   : 5;
 	uint16_t month_e : 4;
 	uint16_t year_e  : 7;
-};
-
-uint8_t N98Init = 0;
-uint KeyS[132];
-char SBoxInverse[] =
-{
-	13, 3, 11, 0, 10, 6, 5, 12, 1, 14, 4, 7, 15, 9, 8, 2,
-	5, 8, 2, 14, 15, 6, 12, 3, 11, 4, 7, 9, 1, 13, 10, 0,
-	12, 9, 15, 4, 11, 14, 1, 2, 0, 3, 6, 13, 5, 8, 10, 7,
-	0, 9, 10, 7, 11, 14, 6, 13, 3, 5, 12, 2, 4, 8, 15, 1,
-	5, 0, 8, 3, 10, 9, 7, 14, 2, 12, 11, 6, 4, 15, 13, 1,
-	8, 15, 2, 9, 4, 1, 13, 14, 11, 6, 5, 3, 7, 12, 10, 0,
-	15, 10, 1, 13, 5, 3, 6, 0, 4, 9, 14, 7, 2, 12, 8, 11,
-	3, 0, 6, 13, 9, 14, 15, 8, 5, 12, 11, 7, 10, 1, 4, 2
 };
 
 static void parse_via_date(const uint8_t *buf, struct via_date *vd, int32_t fend)
@@ -915,155 +1150,233 @@ void hdSurEncPhase2_D2_13_15(uint8_t *cws)
 	ExchangeCWs((uint8_t *) &cws[8], (uint8_t *) &cws[0]);
 }
 
-uint getBit(uint number, int bt)
+static const uint8_t nano98_sbox_inverse[128] =
 {
-	return (number >> bt ) & 1;
-}
+	13, 3, 11, 0, 10, 6, 5, 12, 1, 14, 4, 7, 15, 9, 8, 2,
+	5, 8, 2, 14, 15, 6, 12, 3, 11, 4, 7, 9, 1, 13, 10, 0,
+	12, 9, 15, 4, 11, 14, 1, 2, 0, 3, 6, 13, 5, 8, 10, 7,
+	0, 9, 10, 7, 11, 14, 6, 13, 3, 5, 12, 2, 4, 8, 15, 1,
+	5, 0, 8, 3, 10, 9, 7, 14, 2, 12, 11, 6, 4, 15, 13, 1,
+	8, 15, 2, 9, 4, 1, 13, 14, 11, 6, 5, 3, 7, 12, 10, 0,
+	15, 10, 1, 13, 5, 3, 6, 0, 4, 9, 14, 7, 2, 12, 8, 11,
+	3, 0, 6, 13, 9, 14, 15, 8, 5, 12, 11, 7, 10, 1, 4, 2
+};
 
-void SBitslice(uint* Iarray, int offsetin, uint* Oarray, int offsetout, int row, char* box)
+/* Precomputed read-only Nano 98 key schedules: fallback (index 0) and 0x21 (index 1).
+ * Selected independently per ECM so changing indices and concurrent readers
+ * never share mutable schedule state.
+ */
+static const uint32_t nano98_keys[2][132] =
 {
-	int bi, input, l, output;
-	uint calcArray[4]  = {0, 0, 0, 0};
-
-	for (bi = 0; bi < 32; bi++)
 	{
-		input = 0;
-
-		for (l = 0; l < 4; l++)
-		{
-			input += getBit(Iarray[l + offsetin], bi) << l;
-		}
-
-		output = box[input + 16 * row];
-
-		for (l = 0; l < 4; l++)
-		{
-			calcArray[l] += getBit(output, l) << bi;
-		}
-	}
-
-	for (l = 0; l < 4; l++)
+		0x6F5795D0U, 0xA7E3A3CEU, 0xF2D998EDU, 0x8ED77390U,
+		0x8092730AU, 0xECE6554AU, 0x60A3EBD1U, 0x4113A999U,
+		0xFA49CA68U, 0x86E649C3U, 0xEF402A3CU, 0x5108D22AU,
+		0x99EEBC8BU, 0x8280A673U, 0x2E1905B0U, 0x0FA9026FU,
+		0x3413B4B0U, 0x02913E20U, 0xEA3F3D7AU, 0x8F27BBF2U,
+		0xFCA3985AU, 0x238DC99CU, 0x610536D2U, 0x87D980AFU,
+		0x35F660F8U, 0x5D8751BBU, 0xFE9B100CU, 0x415297C6U,
+		0xEE42D6EDU, 0xD6766CEBU, 0x41B4F7D7U, 0xE97FD458U,
+		0xF6C9CCA8U, 0xEA423134U, 0xD4EC2645U, 0xBCF648C7U,
+		0x46D1E86CU, 0x0B566124U, 0x6B736DB9U, 0xEC2D2132U,
+		0x32B84C52U, 0xAB5DA91EU, 0x7BFF737FU, 0xACEC090BU,
+		0x8482BB59U, 0xD7A0187AU, 0xB89DD673U, 0x7ED5EA77U,
+		0xD8E083A1U, 0x106F0679U, 0xF555C276U, 0x2B2A6DF9U,
+		0x6A3EB570U, 0x7EDA461CU, 0x074B0765U, 0xD3692B4FU,
+		0x0AB5FE41U, 0xECDE7CE5U, 0xF9D5D5B0U, 0xD7FA42E1U,
+		0xD2442936U, 0xEEB113FFU, 0x1D07F106U, 0x5E4F43DEU,
+		0xCE636762U, 0x8365CD79U, 0x62773B2FU, 0xA3FBCB18U,
+		0xA7DD8D94U, 0xD72C46C8U, 0xE8ACD046U, 0x31B4BFDBU,
+		0xE15FA63EU, 0x056ABCE9U, 0x016D671BU, 0x81F0FF69U,
+		0x9DD3267BU, 0x8E142C05U, 0x3F29596EU, 0x6B152640U,
+		0x9B0B05A4U, 0x32FCE59AU, 0xAA5A880FU, 0x03722FB5U,
+		0xD6D3AC8AU, 0x227497F1U, 0xE1F9B18DU, 0xE135BA06U,
+		0x69E65C17U, 0x59EE3713U, 0x8D26C9BBU, 0xCAB80081U,
+		0xD2A92687U, 0xCB6E4C54U, 0x6BB274EEU, 0x576A5C11U,
+		0x82B76E53U, 0x0DC644AFU, 0x58B92C6DU, 0xE6712892U,
+		0x49786166U, 0x1C008534U, 0xE9E89F05U, 0x53A44454U,
+		0x5C7D40D9U, 0x7D1054A5U, 0xE45422E5U, 0xFD9652A6U,
+		0xFB9CFFB0U, 0x44B250C1U, 0x049DDF9EU, 0x307836D4U,
+		0x4E25CA80U, 0xEC3B40C6U, 0x7D89514DU, 0x2E67F4D9U,
+		0x0C5028EDU, 0xDCE119ECU, 0xE1258A5CU, 0x614CF840U,
+		0xA9031CC4U, 0xEFE0E087U, 0x5C02CC6EU, 0x566D1DCBU,
+		0x3A247410U, 0x3D862BA3U, 0x08E1E2B0U, 0x441D77A7U,
+		0x7BEBC481U, 0x2F572675U, 0x84A2550DU, 0x60B526D6U,
+	},
 	{
-		Oarray[l + offsetout] = calcArray[l];
+		0x3FCA669DU, 0x291C7E31U, 0xBE9102A9U, 0x84504B16U,
+		0x316DF912U, 0x41956333U, 0xD8CCE7A9U, 0x1C36FBFCU,
+		0xD454E149U, 0x5652EB69U, 0x5267362EU, 0x871B4DD2U,
+		0xD42C9D34U, 0x229002F9U, 0x9CA7C237U, 0x1C939B6DU,
+		0x38D07050U, 0x020B2DE2U, 0x06A5136DU, 0xA4F8DAE5U,
+		0x080B85BCU, 0x94E63FB4U, 0xD810C239U, 0x35E358B4U,
+		0xD16CCC4EU, 0xB65B0DEEU, 0xBFAFCAE1U, 0x544683FCU,
+		0xF170E5CCU, 0xCBF031E5U, 0xA7E43E92U, 0x9526F24AU,
+		0x5005E067U, 0x38076485U, 0x882252E0U, 0xAA9FB149U,
+		0x85D92607U, 0x8208BFA1U, 0x9A565CBCU, 0xC88CA012U,
+		0xC81522F9U, 0x07EEA56FU, 0xC52F4D2AU, 0x33E1BEE0U,
+		0x352A30A7U, 0x58BB5539U, 0x3E4F7D77U, 0x3F902A69U,
+		0xEE4D324AU, 0x4D7D7C0AU, 0x56CE54D5U, 0x62A3EDF3U,
+		0x0E7C8519U, 0x799FCDB5U, 0xCA0DA0F8U, 0xDB72E41FU,
+		0xEC4EDA6DU, 0xC9751E89U, 0xA7A805BFU, 0xEA000D31U,
+		0xCBA6D1F1U, 0x4ED645F6U, 0xA876A0C6U, 0xF2DA2FAAU,
+		0x90B8C9E5U, 0xD039689DU, 0x521F78D6U, 0xAE410CFDU,
+		0x1CBFE58FU, 0xF8F563F2U, 0x3209C519U, 0xA6AB1D0FU,
+		0xDD7C3E45U, 0xC7D740D7U, 0x3535108CU, 0xCC9412BBU,
+		0x82B40ABAU, 0xF5E214CBU, 0x642B568AU, 0xCB51672DU,
+		0xEC0E071DU, 0xA2E22B28U, 0x63E7D1F5U, 0xF53CBF14U,
+		0x707C8DEBU, 0xA6CE5901U, 0xBEFF498BU, 0x092DFC3EU,
+		0x22FD367AU, 0x6FEC7B7EU, 0xBEB5D457U, 0xFF63928AU,
+		0xFBD93BDDU, 0x58DDA963U, 0x6A4316D0U, 0x62AA75FBU,
+		0x851EC28AU, 0x0AE55DD5U, 0x45FAC9D4U, 0xBBA0509BU,
+		0x162BB1D0U, 0x33F63CEFU, 0x33BF1275U, 0x128A09F6U,
+		0x25BFA855U, 0xCBF2D057U, 0x10D52F2EU, 0x177C47DEU,
+		0xD1687B19U, 0x5DFC6C64U, 0x8B6CA8E2U, 0x66F99B0DU,
+		0x574B0B91U, 0xD821BEFAU, 0xA59BED90U, 0x1E667569U,
+		0x9F222821U, 0xA2DC8DB3U, 0xA1D39BD1U, 0x7B0A5AD1U,
+		0x11155120U, 0xB710A5CBU, 0x0066302FU, 0x440854BEU,
+		0x749FC3A5U, 0xC32C403CU, 0x4D75CC52U, 0x497B2333U,
+		0x5F30188CU, 0x6F52A7FBU, 0xD60B4D28U, 0x111C8029U,
 	}
+};
+
+static uint32_t nano98_rotr(uint32_t value, unsigned int bits)
+{
+	return (value >> bits) | (value << (32U - bits));
 }
 
-void xorBlock(uint* data, int offset)
+static size_t viaccess_nano98_schedule_id(uint8_t key_idx)
 {
-	int i;
-	for (i = 0; i < 4; i++)
-	{
-		data[i] ^= KeyS[i + 4*offset];
-	}
+	return (key_idx == 0x21) ? 1U : 0U;
 }
 
-uint rotr(uint val, int nbits)
+static const char *viaccess_nano98_schedule_name(size_t schedule_id)
 {
-	return ((val >> nbits) + (val << (32 - nbits)));
+	return (schedule_id == 1U) ? "0x21" : "fallback";
 }
 
-void LTBitsliceInverse(uint* data)
+static void viaccess_nano98_decrypt(uint8_t data[16], uint8_t key_idx)
 {
-	uint C0 = data[0];
-	uint C1 = data[1];
-	uint C2 = data[2];
-	uint C3 = data[3];
-	C2  = rotr(C2, 22);
-	C0  = rotr(C0, 5);
-	C2 ^= C3 ^ (C1 << 7);
-	C0 ^= C1 ^ C3;
-	C3  = rotr(C3, 7);
-	C3 ^= C2 ^ (C0 << 3);
-	C1  = rotr(C1, 1);
-	C1 ^= C0 ^ C2;
-	C2  = rotr(C2, 3);
-	C0  = rotr(C0, 13);
-	data[0] = C0;
-	data[1] = C1;
-	data[2] = C2;
-	data[3] = C3;
-}
-
-void N98_decrypt(byte* data)
-{
-	int r; // round
-	int i, j;
-	uint N98[4]; // make 32 bits words
+	const uint32_t *keys = nano98_keys[viaccess_nano98_schedule_id(key_idx)];
+	uint32_t state[4];
+	int i, round;
 
 	for(i = 0; i < 4; i++)
 	{
-		N98[i] = data[4 * i] + (data[4 * i + 1] << 8) + (data[4 * i + 2] << 16) + (data[4 * i + 3] << 24);
+		state[i] = (uint32_t)data[4 * i]
+			| ((uint32_t)data[4 * i + 1] << 8)
+			| ((uint32_t)data[4 * i + 2] << 16)
+			| ((uint32_t)data[4 * i + 3] << 24);
 	}
 
-	for(r = 31; r >= 0; r--) // decrypt, inverse order
+	for(round = 31; round >= 0; round--)
 	{
-		if (r == 31)
+		uint32_t output[4] = { 0, 0, 0, 0 };
+		if(round == 31)
 		{
-			xorBlock(N98, 32);
+			for(i = 0; i < 4; i++)
+			{
+				state[i] ^= keys[128 + i];
+			}
 		}
 		else
 		{
-			LTBitsliceInverse(N98); // inverse Linear Transform
+			state[2] = nano98_rotr(state[2], 22);
+			state[0] = nano98_rotr(state[0], 5);
+			state[2] ^= state[3] ^ (state[1] << 7);
+			state[0] ^= state[1] ^ state[3];
+			state[3] = nano98_rotr(state[3], 7) ^ state[2] ^ (state[0] << 3);
+			state[1] = nano98_rotr(state[1], 1) ^ state[0] ^ state[2];
+			state[2] = nano98_rotr(state[2], 3);
+			state[0] = nano98_rotr(state[0], 13);
 		}
-		SBitslice(N98, 0, N98, 0, (r & 7), SBoxInverse); // SBox inverse, bitslice mode
-		xorBlock(N98, r);
+
+		for(i = 0; i < 32; i++)
+		{
+			uint32_t input = ((state[0] >> i) & 1U)
+				| (((state[1] >> i) & 1U) << 1)
+				| (((state[2] >> i) & 1U) << 2)
+				| (((state[3] >> i) & 1U) << 3);
+			uint8_t value = nano98_sbox_inverse[16 * (round & 7) + input];
+			int word;
+			for(word = 0; word < 4; word++)
+			{
+				output[word] |= ((uint32_t)((value >> word) & 1U)) << i;
+			}
+		}
+
+		for(i = 0; i < 4; i++)
+		{
+			state[i] = output[i] ^ keys[4 * round + i];
+		}
 	}
 
-	for(i = 0; i < 4; i++) // set bytes to caller's array
+	for(i = 0; i < 16; i++)
 	{
-		for(j = 0; j < 4; j++)
-		{
-			data[4 * i + j] = (N98[i] >> 8 * j) & 0xFF;
-		}
+		data[i] = (uint8_t)(state[i / 4] >> (8 * (i % 4)));
 	}
 }
 
-void MakeSubKeys(uint* KeySch, char key98Idx)
+/* Inspect only the three fixed layouts used by the reader. Offsets are relative
+ * to the current nano after provider and optional 96/DE prefixes.
+ * When both D9-context layouts match completely, the second overwrites the first
+ * to preserve existing precedence. If offset 16 already matched a complete Nano 98
+ * payload, bytes at offset 19..20 inside that payload must not cause a false
+ * truncation rejection when length < 29.
+ */
+static bool viaccess_nano98_parse(const uint8_t *data, size_t length,
+	bool *has98, uint8_t *key_idx, uint8_t *has_e0)
 {
-	int i, k;
-	char j;
-	uint w[140] = {0};
-	char Sbox[128];
-	// uint KeyS[132];
+	size_t offsets[2], count = 0, i;
+	*has98 = false;
+	*key_idx = 0;
+	*has_e0 = 0;
 
-	// calc SBox , inverse of SBoxInverse
-	for(i = 0; i < 8; i++) //row
+	if(length >= 2 && data[0] == 0xD9 && data[1] == 0x0A)
 	{
-		for(j = 0; j < 16; j++) // search for column
+		if(length < 12)
 		{
-			k = 0;
-			while (SBoxInverse[k+16*i] != j)
-			{
-				k = k +1;
-			}
-			Sbox[j + 16 * i] = k;
+			return false;
 		}
-	}
-
-	switch (key98Idx)
-	{
-		case 0x21:
+		if(length >= 16 && data[12] == 0xE0 && data[13] == 0x02 && data[15] == 0x02)
 		{
-			w[0] = 0x6341F22E;
-			w[1] = 0x002E2D10;
-			w[2] = 0x181D7704;
-			w[3] = 0x1D93A0F3;
-			w[4] = 1;
-			w[5] = 0;
-			w[6] = 0;
-			w[7] = 0;
-			break;
+			*has_e0 = 1;
 		}
+		offsets[count++] = 16;
+		offsets[count++] = 19;
+	}
+	else if(length >= 4 && data[0] == 0xE0 && data[1] == 0x02 && data[3] == 0x02)
+	{
+		*has_e0 = 1;
+		offsets[count++] = 4;
 	}
 
-	for(i = 0; i < 132; i++)
+	for(i = 0; i < count; i++)
 	{
-		w[i + 8] = rotr((w[i + 0] ^ w[i + 3] ^ w[i + 5] ^ w[i + 7] ^ 0x9E3779B9 ^ i), 21);
+		size_t offset = offsets[i];
+		if(length <= offset || data[offset] != 0x98)
+		{
+			continue;
+		}
+		if(length - offset < 2)
+		{
+			if(!*has98) { return false; }
+			continue;
+		}
+		if(data[offset + 1] != 0x08)
+		{
+			continue;
+		}
+		if(length - offset < 10)
+		{
+			if(!*has98) { return false; }
+			continue;
+		}
+		*has98 = true;
+		*key_idx = data[offset + 9];
 	}
-	for(i = 0; i < 33; i++)
-	{
-		SBitslice(w, (4 * i + 8), KeySch, (4 * i), ((35 - i) & 7), Sbox); // SBox , bitslice mode
-	}
+
+	return true;
 }
 
 static int32_t viaccess_card_init(struct s_reader *reader, ATR *newatr)
@@ -1078,14 +1391,13 @@ static int32_t viaccess_card_init(struct s_reader *reader, ATR *newatr)
 	uint8_t insc0[] = { 0xca, 0xc0, 0x00, 0x00, 0x00 }; // read data item
 	static const uint8_t insFAC[] = { 0x87, 0x02, 0x00, 0x00, 0x03 }; // init FAC
 	static const uint8_t FacDat[] = { 0x00, 0x00, 0x28 };
-	static uint8_t ins8702_data[] = { 0x00, 0x00, 0x11};
-	static uint8_t ins8704[] = { 0x87, 0x04, 0x00, 0x00, 0x07 };
-	static uint8_t ins8706[] = { 0x87, 0x06, 0x00, 0x00, 0x04 };
 
 	if((atr[1] != 0x77) || ((atr[2] != 0x18) && (atr[2] != 0x11) && (atr[2] != 0x19)) || ((atr[9] != 0x68) && (atr[9] != 0x6C) && (atr[9] != 0x64)))
 	{
 		return ERROR;
 	}
+
+	viaccess_reset_e0_state(reader);
 
 	write_cmd(insFAC, FacDat);
 	if(!(cta_res[cta_lr - 2] == 0x90 && cta_res[cta_lr - 1] == 0))
@@ -1099,19 +1411,9 @@ static int32_t viaccess_card_init(struct s_reader *reader, ATR *newatr)
 	}
 
 	struct viaccess_data *csystem_data = reader->csystem_data;
-	write_cmd(insFAC, ins8702_data);
-	if((cta_res[cta_lr - 2] == 0x90) && (cta_res[cta_lr - 1] == 0x00))
+	if(viaccess_query_number_ecm(reader, true, NULL) != OK)
 	{
-		write_cmd(ins8704, NULL);
-		if((cta_res[cta_lr - 2] == 0x90) && (cta_res[cta_lr - 1] == 0x00))
-		{
-			write_cmd(ins8706, NULL);
-			if((cta_res[cta_lr - 2] == 0x90) && (cta_res[cta_lr - 1] == 0x00))
-			{
-				csystem_data->last_geo.number_ecm = (cta_res[2] << 8) | (cta_res[3]);
-				rdr_log(reader, "using ecm #%x for long viaccess ecm", csystem_data->last_geo.number_ecm);
-			}
-		}
+		return ERROR;
 	}
 
 	reader->caid = 0x500;
@@ -1203,38 +1505,66 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 		return ERROR;
 	}
 
-	uint8_t ecmData[ecm88Len];
-	memset(ecmData, 0, ecm88Len);
-	memcpy(ecmData, er->ecm + 4, ecm88Len);
-	uint8_t *ecm88Data = &ecmData[0];
+	int32_t ecm88OrigLen = ecm88Len;
+	uint8_t ecmData[ecm88OrigLen];
 	uint32_t provid = 0;
 	int32_t rc = 0;
 	int32_t hasD2 = 0;
 	uint8_t hasE0 = 0;
-	int32_t has98 = 0;
-	int32_t has9635 = 0;
-	int32_t has9632 = 0;
+	bool has98 = false;
 	int32_t curEcm88len = 0;
 	int32_t nanoLen = 0;
 	uint8_t *nextEcm;
 	uint8_t DE04[MAX_ECM_SIZE];
-	uint8_t nano9635ecm88Data[MAX_ECM_SIZE];
-	uint8_t nano9632ecm88Data[MAX_ECM_SIZE];
 	int32_t D2KeyID = 0;
 	int32_t curnumber_ecm = 0;
 	uint8_t SubECM = 0;
-	char key98Idx = 0;
+	uint8_t key98Idx = 0;
 	// nanoD2 d2 02 0d 02 -> D2 nano, len 2
 	// 0b, 0f, 13 -> pre AES decrypt CW
 	// 0d, 11, 15 -> post AES decrypt CW
 	int32_t nanoD2 = 0; // knowns D2 nanos: 0x0b ,0x0d ,0x0f ,0x11, 0x13, 0x15
+	uint8_t ecmending = reader_get_ecmending(reader);
+	bool retried_ecm_num = false;
+	bool skipped_by_number_ecm = false;
+	bool rejected_long_ecm = false;
+	uint32_t ecm_attempt = 0;
+	uint32_t ecm_candidate = 0;
 	memset(DE04, 0, sizeof(DE04)); //fix dorcel de04 bug
 
+retry_ecm:
+	ecm_attempt++;
+	ecm_candidate = 0;
+	memcpy(ecmData, er->ecm + 4, ecm88OrigLen);
+	uint8_t *ecm88Data = &ecmData[0];
+	ecm88Len = ecm88OrigLen;
+	skipped_by_number_ecm = false;
+	rejected_long_ecm = false;
 	nextEcm = ecm88Data;
-	while(ecm88Len > 0 && !rc)
+
+	while(ecm88Len >= 2 && !rc)
 	{
+		ecm_candidate++;
+		// Reset per-sub-ECM state so a rejected sub-ECM cannot leak into the next one
+		provid = 0;
+		hasD2 = 0;
+		nanoD2 = 0;
+		D2KeyID = 0;
+		hasE0 = 0;
+		has98 = false;
+		key98Idx = 0;
+		curEcm88len = 0;
+		nanoLen = 0;
+		curnumber_ecm = 0;
+		SubECM = 0;
+		DE04[0] = 0;
+
 		if(ecm88Data[0] == 0x00 &&  ecm88Data[1] == 0x00)
 		{
+			if((skipped_by_number_ecm || rejected_long_ecm) && !retried_ecm_num)
+			{
+				break;
+			}
 			// nano 0x00 and len 0x00 aren't valid... something is obviously wrong with this ecm.
 			rdr_log(reader, "ECM: Invalid ECM structure. Rejecting");
 			return ERROR;
@@ -1244,6 +1574,11 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 		if(ecm88Data[0] == 0x80) // nano 80, give ecm len
 		{
 			curEcm88len = ecm88Data[1];
+			if(curEcm88len < 2 || curEcm88len + 2 > ecm88Len)
+			{
+				rdr_log(reader, "ECM: Invalid ECM structure. Rejecting");
+				return ERROR;
+			}
 			nextEcm = ecm88Data + curEcm88len + 2;
 			ecm88Data += 2;
 			ecm88Len -= 2;
@@ -1252,11 +1587,19 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 		if(!curEcm88len) // there was no nano 80 -> simple ecm
 		{
 			curEcm88len = ecm88Len;
+			nextEcm = ecm88Data + curEcm88len;
 		}
 
 		// d2 02 0d 02 -> D2 nano, len 2, select the AES key to be used
 		if(ecm88Data[0] == 0xd2)
 		{
+			int32_t len = ecm88Data[1] + 2;
+			if(len < 4 || len > curEcm88len || len > ecm88Len)
+			{
+				rdr_log(reader, "ECM: Invalid ECM structure. Rejecting");
+				return ERROR;
+			}
+
 			// test if it needs AES decrypt
 			if(ecm88Data[2] == 0x0b)
 			{
@@ -1295,7 +1638,6 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 			}
 
 			// use the d2 arguments to get the key # to be used
-			int32_t len = ecm88Data[1] + 2;
 			D2KeyID = ecm88Data[3];
 			ecm88Data += len;
 			ecm88Len -= len;
@@ -1310,41 +1652,57 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 		// 40 07 03 0b 00 -> nano 40, len =7 ident 030B00 (tntsat), key #0 <== we're pointing here
 		// 09 -> use key #9
 		// 05 67 00
-		if((ecm88Data[0] == 0x90 || ecm88Data[0] == 0x40) && (ecm88Data[1] == 0x03 || ecm88Data[1] == 0x07))
+		if(ecm88Len >= 2 && curEcm88len >= 2 && (ecm88Data[0] == 0x90 || ecm88Data[0] == 0x40) && (ecm88Data[1] == 0x03 || ecm88Data[1] == 0x07))
 		{
 			uint8_t ident[3], keynr;
 			uint8_t *ecmf8Data = 0;
 			int32_t ecmf8Len = 0;
 			nanoLen = ecm88Data[1] + 2;
+			if(nanoLen > curEcm88len || nanoLen > ecm88Len)
+			{
+				rdr_log(reader, "ECM: Invalid ECM structure. Rejecting");
+				return ERROR;
+			}
 			keynr = ecm88Data[4] & 0x0F;
 			// 40 07 03 0b 00 -> nano 40, len =7 ident 030B00 (tntsat), key #0 <== we're pointing here
 			// 09 -> use key #9
 
 			if(nanoLen > 5)
 			{
+				uint8_t ending = ecm88Data[nanoLen - 1];
 				curnumber_ecm = (ecm88Data[6] << 8) | (ecm88Data[7]);
-				rdr_log_dbg(reader, D_READER, "checking if the ecm number (%x) match the card one (%x)", curnumber_ecm, csystem_data->last_geo.number_ecm);
+				rdr_log_dbg(reader, D_READER, "checking if the ecm number (%x) match the card one (%x)", curnumber_ecm, csystem_data->number_ecm);
 
 				// if we have an ecm number we check it.
 				// we can't assume that if the nano len is 5 or more we have an ecm number
 				// as some card don't support this
-				if(csystem_data->last_geo.number_ecm > 0)
+				if(csystem_data->number_ecm > 0)
 				{
-					if(csystem_data->last_geo.number_ecm == curnumber_ecm && !(ecm88Data[nanoLen - 1] == 0x01))
+					uint8_t rejected_ending = (ecmending == 1) ? 0x00 : 0x01;
+					bool num_mismatch = (csystem_data->number_ecm != curnumber_ecm);
+					bool ending_mismatch = (ending == rejected_ending);
+					if(!num_mismatch && !ending_mismatch)
 					{
 						keynr = ecm88Data[5];
-						rdr_log_dbg(reader, D_READER, "keyToUse = %02x, ECM ending with %02x", ecm88Data[5], ecm88Data[nanoLen - 1]);
+						viaccess_log_dbg(reader, D_READER,
+							"[viaccess-reader] ECM attempt=%u candidate=%u selected ecm=%04X card=%04X ending=%02X",
+							ecm_attempt, ecm_candidate, (unsigned int)curnumber_ecm, (unsigned int)csystem_data->number_ecm, ending);
+						rdr_log_dbg(reader, D_READER, "keyToUse = %02x, ECM ending with %02x", ecm88Data[5], ending);
 					}
 					else
 					{
-						if(ecm88Data[nanoLen - 1] == 0x01)
+						const char *reason = (num_mismatch && ending_mismatch) ? "ecm number and ending mismatch"
+							: num_mismatch ? "ecm number mismatch"
+							: "ending mismatch";
+						if(num_mismatch)
 						{
-							rdr_log_dbg(reader, D_READER, "Skip ECM ending with = %02x for ecm number (%x) for provider %02x%02x%02x", ecm88Data[nanoLen - 1], curnumber_ecm, ecm88Data[2], ecm88Data[3], ecm88Data[4]);
+							skipped_by_number_ecm = true;
 						}
-
-						rdr_log_dbg(reader, D_READER, "Skip ECM ending with = %02x for ecm number (%x)", ecm88Data[nanoLen - 1], curnumber_ecm);
+						viaccess_log_dbg(reader, D_READER,
+							"[viaccess-reader] ECM attempt=%u candidate=%u skipped reason=\"%s\" ecm=%04X card=%04X ending=%02X",
+							ecm_attempt, ecm_candidate, reason, (unsigned int)curnumber_ecm, (unsigned int)csystem_data->number_ecm, ending);
 						ecm88Data = nextEcm;
-						ecm88Len -= curEcm88len;
+						ecm88Len = (int32_t)((ecmData + ecm88OrigLen) - nextEcm);
 
 						continue; // loop to next ecm
 					}
@@ -1352,13 +1710,22 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 				else // long ecm but we don't have an ecm number so we have to try them all.
 				{
 					keynr = ecm88Data[5];
+					viaccess_log_dbg(reader, D_READER,
+						"[viaccess-reader] ECM attempt=%u candidate=%u selected ecm=%04X card=0000 ending=%02X",
+						ecm_attempt, ecm_candidate, (unsigned int)curnumber_ecm, ending);
 					rdr_log_dbg(reader, D_READER, "keyToUse = %02x", ecm88Data[5]);
 				}
 			}
+			else
+			{
+				viaccess_log_dbg(reader, D_READER,
+					"[viaccess-reader] ECM attempt=%u candidate=%u selected short-ecm",
+					ecm_attempt, ecm_candidate);
+			}
 
 			memcpy(ident, &ecm88Data[2], sizeof(ident));
-			provid = b2i(3, ident);
 			ident[2] &= 0xF0;
+			provid = b2i(3, ident);
 
 			if(hasD2 && reader->aes_list)
 			{
@@ -1377,135 +1744,161 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 				return ERROR;
 			}
 
-			SubECM = ecm88Data[nanoLen - 1] ; // 01 permut 4 , FF no permut
+			SubECM = (nanoLen > 5) ? ecm88Data[nanoLen - 1] : 0; // 01 permut 4 , FF no permut
 			ecm88Data += nanoLen;
 			ecm88Len -= nanoLen;
 			curEcm88len -= nanoLen;
+			int32_t avail = MIN(curEcm88len, ecm88Len);
 
-			if(ecm88Data[0] == 0x96 && ecm88Data[1] == 0x35)
+			if(avail >= 2 && ecm88Data[0] == 0x96 && ecm88Data[1] == 0x35)
 			{
+				if(avail <= 55)
+				{
+					rdr_log(reader, "ecm invalid! len=%d", avail);
+					return ERROR;
+				}
 				rdr_log_dbg(reader, D_READER, "[viaccess-reader] nano 96/35 ECM detected!");
 				ecm88Data += 55;
-				has9635 = 1;
+				avail -= 55;
 			}
 
-			if(ecm88Data[0] == 0x96 && ecm88Data[1] == 0x32)
+			if(avail >= 2 && ecm88Data[0] == 0x96 && ecm88Data[1] == 0x32)
 			{
+				if(avail <= 52)
+				{
+					rdr_log(reader, "ecm invalid! len=%d", avail);
+					return ERROR;
+				}
 				rdr_log_dbg(reader, D_READER, "[viaccess-reader] nano 96/32 ECM detected!");
 				ecm88Data += 52;
-				has9632 = 1;
+				avail -= 52;
 			}
 
-			if(ecm88Data[0] == 0xDE && ecm88Data[1] == 0x04)
+			if(avail >= 2 && ecm88Data[0] == 0xDE && ecm88Data[1] == 0x04)
 			{
+				if(avail <= 6)
+				{
+					rdr_log(reader, "ecm invalid! len=%d", avail);
+					return ERROR;
+				}
 				rdr_log_dbg(reader, D_READER, "[viaccess-reader] nano DE/04 ECM detected!");
 				memcpy(DE04, &ecm88Data[0], 6);
 				ecm88Data += 6;
+				avail -= 6;
 			}
 
-			if((ecm88Data[0] == 0xD9) && (ecm88Data[1] == 0x0A))
+			if(avail >= 2 && ecm88Data[0] == 0xD9 && ecm88Data[1] == 0x0A)
 			{
-				rdr_log_dbg(reader, D_READER,"[viaccess-reader] nano D9/0A ECM detected!");
-
-				if((ecm88Data[12] == 0xE0) && (ecm88Data[13] == 0x02)  && (ecm88Data[15] == 0x02))  // accept parental data 0F for ecm88Data[2]
-				{
-					rdr_log_dbg(reader, D_READER,"[viaccess-reader] nano E0/02 ECM detected!");
-					hasE0 = 1;
-				}
-
-				if((ecm88Data[16] == 0x98) && (ecm88Data[17] == 0x08))
-				{
-					rdr_log_dbg(reader, D_READER,"[viaccess-reader] nano 98/08 ECM detected!");
-					has98 = 1;
-					key98Idx = ecm88Data[25];
-					rdr_log_dbg(reader, D_READER,"[viaccess-reader] nano 98 Index : %02X", key98Idx);
-				}
-
-				if((ecm88Data[19] == 0x98) && (ecm88Data[20] == 0x08))
-				{
-					rdr_log_dbg(reader, D_READER,"[viaccess-reader] nano 98/08 ECM detected!");
-					has98 = 1;
-					key98Idx = ecm88Data[28];
-					rdr_log_dbg(reader, D_READER,"[viaccess-reader] nano 98 Index : %02X", key98Idx);
-				}
+				rdr_log_dbg(reader, D_READER, "[viaccess-reader] nano D9/0A ECM detected!");
 			}
 
-			if((ecm88Data[0] == 0xE0) && (ecm88Data[1] == 0x02)  && (ecm88Data[3] == 0x02))  // accept parental data 0F for ecm88Data[2]
+			if(!viaccess_nano98_parse(ecm88Data, (size_t)avail, &has98, &key98Idx, &hasE0))
 			{
-				rdr_log_dbg(reader, D_READER,"[viaccess-reader] nano E0/02 ECM detected!");
-				hasE0 = 1;
-
-				if((ecm88Data[4] == 0x98) && (ecm88Data[5] == 0x08))
-				{
-					rdr_log_dbg(reader, D_READER,"[viaccess-reader] nano 98/08 ECM detected!");
-					has98 = 1;
-					key98Idx = ecm88Data[13];
-					rdr_log_dbg(reader, D_READER,"[viaccess-reader] nano 98 Index : %02X", key98Idx);
-				}
+				rdr_log(reader, "ECM: Truncated Nano 98 structure");
+				return ERROR;
 			}
 
-			if(csystem_data->last_geo.provid != provid)
+			if(hasE0)
 			{
-				csystem_data->last_geo.provid = provid;
-				csystem_data->last_geo.geo_len = 0;
-				csystem_data->last_geo.geo[0] = 0;
+				rdr_log_dbg(reader, D_READER, "[viaccess-reader] nano E0/02 ECM detected!");
+			}
+
+			if(has98)
+			{
+				rdr_log_dbg(reader, D_READER, "[viaccess-reader] nano 98/08 ECM detected!");
+				rdr_log_dbg(reader, D_READER, "[viaccess-reader] nano 98 Index : %02X", key98Idx);
+			}
+
+			if(!csystem_data->last_geo.provid_valid || csystem_data->last_geo.provid != provid)
+			{
+				viaccess_reset_geo_cache(reader, "provider change");
 				write_cmd(insa4, ident); // set provider
+				if(cta_lr >= 2 && cta_res[cta_lr - 2] == 0x90 && cta_res[cta_lr - 1] == 0x00)
+				{
+					csystem_data->last_geo.provid = provid;
+					csystem_data->last_geo.provid_valid = true;
+				}
 			}
 
 			// Nano D2 0x0b, 0x0f, 0x13 -> pre AES decrypt CW
+			bool pre_aes_missing = false;
 			if(hasD2 && (nanoD2 == 0x0b|| nanoD2 == 0x0f|| nanoD2 == 0x13))
 			{
-				uint8_t *ecm88DataCW = ecm88Data;
+				uint8_t *ecm88DataCW = NULL;
 				int32_t cwStart = 0;
-				//int32_t cwStartRes = 0;
-				int32_t must_exit = 0;
 
-				// find CW start
-				while(cwStart < curEcm88len - 1 && !must_exit)
+				// find CW start within the validated remaining sub-ECM payload
+				while(cwStart <= avail - 2)
 				{
+					int32_t step = ecm88Data[cwStart + 1] + 2;
+					if(cwStart + step > avail)
+					{
+						break;
+					}
 					if(ecm88Data[cwStart] == 0xEA && ecm88Data[cwStart + 1] == 0x10)
 					{
-						ecm88DataCW = ecm88DataCW + cwStart + 2;
-						must_exit = 1;
+						ecm88DataCW = ecm88Data + cwStart + 2;
+						break;
 					}
 
-					cwStart = cwStart + ecm88Data[cwStart + 1] + 2; // parse via nanos
-					//cwStart++; // error if EA 10 in nanos datas
+					cwStart += step; // parse via nanos
 				}
 
-				if(nanoD2 == 0x0f)
+				if(!ecm88DataCW)
 				{
-					hdSurEncPhase1_D2_0F_11(ecm88DataCW);
-					hdSurEncPhase2_D2_0F_11(ecm88DataCW);
+					if(viaccess_pre_aes_needs_cw(reader, provid, D2KeyID, nanoD2))
+					{
+						rdr_log(reader, "ECM: Invalid ECM structure (missing EA/10). Rejecting");
+						snprintf(ea->msglog, MSGLOGSIZE, "Invalid ECM structure (missing EA/10)");
+						return ERROR;
+					}
+					if(aes_decrypt_from_list(reader->aes_list, 0x500, (uint32_t)(provid & 0xFFFFF0), D2KeyID, NULL, 0) == 0)
+					{
+						pre_aes_missing = true;
+						snprintf(ea->msglog, MSGLOGSIZE, "Missing AES key(%d)[aka E%X]", D2KeyID, D2KeyID);
+					}
 				}
-
-				if(nanoD2 == 0x13)
+				else
 				{
-					hdSurEncPhase1_D2_13_15(ecm88DataCW);
-				}
+					if(nanoD2 == 0x0f)
+					{
+						hdSurEncPhase1_D2_0F_11(ecm88DataCW);
+						hdSurEncPhase2_D2_0F_11(ecm88DataCW);
+					}
 
-				// use AES from list to decrypt CW
-				rdr_log_dbg(reader, D_READER, "Decoding CW : using AES key id %d for provider %06x", D2KeyID, (provid & 0xFFFFF0));
+					if(nanoD2 == 0x13)
+					{
+						hdSurEncPhase1_D2_13_15(ecm88DataCW);
+					}
 
-				if(aes_decrypt_from_list(reader->aes_list, 0x500, (uint32_t)(provid & 0xFFFFF0), D2KeyID, &ecm88DataCW[0], 16) == 0)
-				{
-					snprintf(ea->msglog, MSGLOGSIZE, "Missing AES key(%d)[aka E%X]",D2KeyID, D2KeyID);
-				}
+					// use AES from list to decrypt CW
+					rdr_log_dbg(reader, D_READER, "Decoding CW : using AES key id %d for provider %06x", D2KeyID, (provid & 0xFFFFF0));
 
-				if(nanoD2 == 0x0f)
-				{
-					hdSurEncPhase1_D2_0F_11(ecm88DataCW);
-				}
+					if(aes_decrypt_from_list(reader->aes_list, 0x500, (uint32_t)(provid & 0xFFFFF0), D2KeyID, &ecm88DataCW[0], 16) == 0)
+					{
+						pre_aes_missing = true;
+						snprintf(ea->msglog, MSGLOGSIZE, "Missing AES key(%d)[aka E%X]",D2KeyID, D2KeyID);
+					}
 
-				if(nanoD2 == 0x13)
-				{
-					hdSurEncPhase2_D2_13_15(ecm88DataCW);
+					if(nanoD2 == 0x0f)
+					{
+						hdSurEncPhase1_D2_0F_11(ecm88DataCW);
+					}
+
+					if(nanoD2 == 0x13)
+					{
+						hdSurEncPhase2_D2_13_15(ecm88DataCW);
+					}
 				}
 			}
 
-			while(ecm88Len > 1 && ecm88Data[0] < 0xA0)
+			while(avail > 1 && ecm88Data[0] < 0xA0)
 			{
 				nanoLen = ecm88Data[1] + 2;
+				if(nanoLen > avail)
+				{
+					break;
+				}
 
 				if(!ecmf8Data)
 				{
@@ -1513,91 +1906,200 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 				}
 
 				ecmf8Len += nanoLen;
-				ecm88Len -= nanoLen;
-				curEcm88len -= nanoLen;
+				avail -= nanoLen;
 				ecm88Data += nanoLen;
 			}
 
 			if(ecmf8Len)
 			{
-				if(csystem_data->last_geo.geo_len != ecmf8Len || memcmp(csystem_data->last_geo.geo, ecmf8Data, csystem_data->last_geo.geo_len))
+				if(ecmf8Len < 0 || ecmf8Len > 0xFF)
 				{
-					memcpy(csystem_data->last_geo.geo, ecmf8Data, ecmf8Len);
-					csystem_data->last_geo.geo_len = ecmf8Len;
+					rdr_log(reader, "ECM: geographic data too long! len=%d", ecmf8Len);
+					return ERROR;
+				}
+				bool geo_changed = (csystem_data->last_geo.geo_len != ecmf8Len
+					|| memcmp(csystem_data->last_geo.geo, ecmf8Data, csystem_data->last_geo.geo_len) != 0);
+				bool key_changed = (csystem_data->last_geo.geo_keynr != keynr);
+				if(geo_changed || key_changed)
+				{
+					if(csystem_data->last_geo.geo_len != 0)
+					{
+						const char *geo_reason = (geo_changed && key_changed) ? "geographic data and key change"
+							: geo_changed ? "geographic data change"
+							: "key number change";
+						viaccess_log_dbg(reader, D_READER,
+							"[viaccess-reader] geo cache invalidated (geo-only): reason=\"%s\" provid=%06X old_len=%u old_keynr=%02X new_len=%d new_keynr=%02X",
+							geo_reason, csystem_data->last_geo.provid, (unsigned int)csystem_data->last_geo.geo_len,
+							csystem_data->last_geo.geo_keynr, ecmf8Len, keynr);
+					}
+					csystem_data->last_geo.geo_len = 0;
+					csystem_data->last_geo.geo_keynr = 0;
+					csystem_data->last_geo.geo[0] = 0;
 					insf8[3] = keynr;
-					insf8[4] = ecmf8Len;
-					write_cmd(insf8, ecmf8Data);
+					insf8[4] = (uint8_t)ecmf8Len;
+					if(card_write(reader, insf8, ecmf8Data, cta_res, &cta_lr))
+					{
+						viaccess_log_dbg(reader, D_READER,
+							"[viaccess-reader] ECM attempt=%u candidate=%u failed: insf8 transport error",
+							ecm_attempt, ecm_candidate);
+						viaccess_reset_geo_cache(reader, "failed request");
+						return ERROR;
+					}
+					if(cta_lr >= 2 && (cta_res[cta_lr - 2] == 0x90 || cta_res[cta_lr - 2] == 0x91)
+						&& cta_res[cta_lr - 1] == 0x00)
+					{
+						memcpy(csystem_data->last_geo.geo, ecmf8Data, ecmf8Len);
+						csystem_data->last_geo.geo_len = (uint8_t)ecmf8Len;
+						csystem_data->last_geo.geo_keynr = keynr;
+					}
 				}
 			}
 
 			ins88[2] = ecmf8Len ? 1 : 0;
 			ins88[3] = keynr;
-			ins88[4] = (curEcm88len > 0xFF) ? 0x00 : curEcm88len;
 
 			//
 			// we should check the nano to make sure the ecm is valid
 			// we should look for at least 1 E3 nano, 1 EA nano and the F0 signature nano
 			//
-			// DE04
+			const uint8_t *ins88_data = ecm88Data;
 			if(DE04[0] == 0xDE)
 			{
-				uint32_t l = curEcm88len - 6;
-				if(l > MAX_ECM_SIZE || curEcm88len <= 6)    //don't known if this is ok...
+				if(avail <= 0 || avail + 6 > 0xFF)
 				{
-					rdr_log(reader, "ecm invalid/too long! len=%d", curEcm88len);
+					rdr_log(reader, "ecm invalid/too long! len=%d", avail + 6);
 					return ERROR;
 				}
 
-				memcpy(DE04 + 6, (uint8_t *)ecm88Data, l);
-				write_cmd(ins88, DE04); // request dcw
-			}
-			else if(has9635)
-			{
-				ins88[4] -= 0x37;
-				memcpy(nano9635ecm88Data, (uint8_t *)ecm88Data, ins88[4]);
-				write_cmd(ins88, nano9635ecm88Data);
-			}
-			else if(has9632)
-			{
-				ins88[4] -= 0x34;
-				memcpy(nano9632ecm88Data, (uint8_t *)ecm88Data, ins88[4]);
-				write_cmd(ins88, nano9632ecm88Data);
+				memcpy(DE04 + 6, ecm88Data, (size_t)avail);
+				ins88[4] = (uint8_t)(avail + 6);
+				ins88_data = DE04;
 			}
 			else
 			{
-				write_cmd(ins88, (uint8_t *)ecm88Data); // request dcw
+				if(avail <= 0 || avail > 0xFF)
+				{
+					rdr_log(reader, "ECM: Invalid ECM length! len=%d", avail);
+					return ERROR;
+				}
+
+				ins88[4] = (uint8_t)avail;
 			}
 
-			write_cmd(insc0, NULL); // read dcw
-
-			switch(cta_res[0])
+			if(card_write(reader, ins88, ins88_data, cta_res, &cta_lr))
 			{
-				case 0xe8: // even
-					if(cta_res[1] == 8)
-					{
-						memcpy(ea->cw, cta_res + 2, 8);
-						rc = 1;
-					} break;
+				viaccess_log_dbg(reader, D_READER,
+					"[viaccess-reader] ECM attempt=%u candidate=%u failed: ins88 transport error",
+					ecm_attempt, ecm_candidate);
+				viaccess_reset_geo_cache(reader, "failed request");
+				return ERROR;
+			}
 
-				case 0xe9: // odd
-					if(cta_res[1] == 8)
-					{
-						memcpy(ea->cw + 8, cta_res + 2, 8);
-						rc = 1;
-					} break;
+			if(card_write(reader, insc0, NULL, cta_res, &cta_lr))
+			{
+				viaccess_log_dbg(reader, D_READER,
+					"[viaccess-reader] ECM attempt=%u candidate=%u failed: insc0 transport error",
+					ecm_attempt, ecm_candidate);
+				viaccess_reset_geo_cache(reader, "failed request");
+				return ERROR;
+			}
 
-				case 0xea: // complete
-					if(cta_res[1] == 16)
-					{
-						memcpy(ea->cw, cta_res + 2, 16);
-						rc = 1;
-					} break;
+			// Validate both the full CW response (header + payload + 2 trailing SW bytes)
+			// and a normal-completion SW1 class (0x90/0x91). SW2 is intentionally not
+			// restricted to 0x00/0x08 because Viaccess error replies return 2-byte SWs
+			// without an E8/E9/EA payload, whereas some card variants set informational
+			// SW2 flags alongside a valid CW.
+			if(cta_lr >= 4 && (cta_res[cta_lr - 2] == 0x90 || cta_res[cta_lr - 2] == 0x91))
+			{
+				switch(cta_res[0])
+				{
+					case 0xe8: // even
+						if(cta_res[1] == 8 && cta_lr >= 12)
+						{
+							memcpy(ea->cw, cta_res + 2, 8);
+							rc = 1;
+						} break;
 
-				default :
-					ecm88Data = nextEcm;
-					ecm88Len -= curEcm88len;
-					rdr_log_dbg(reader, D_READER, "Error: card respondend %02X %02X, trying next ECM", cta_res[0], cta_res[1]);
-					snprintf(ea->msglog, MSGLOGSIZE, "key to use is not the current one, trying next ECM");
+					case 0xe9: // odd
+						if(cta_res[1] == 8 && cta_lr >= 12)
+						{
+							memcpy(ea->cw + 8, cta_res + 2, 8);
+							rc = 1;
+						} break;
+
+					case 0xea: // complete
+						if(cta_res[1] == 16 && cta_lr >= 20)
+						{
+							memcpy(ea->cw, cta_res + 2, 16);
+							rc = 1;
+						} break;
+
+					default:
+						break;
+				}
+
+				if(rc)
+				{
+					if(cta_res[cta_lr - 1] != 0x00 && cta_res[cta_lr - 1] != 0x08)
+					{
+						rdr_log_dbg(reader, D_READER, "ECM: card returned CW with status %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+					}
+					if(!pre_aes_missing)
+					{
+						ea->msglog[0] = '\0';
+					}
+				}
+			}
+
+			if(!rc)
+			{
+				// Invalidate cached provider/geo state so a desynced cache cannot stay stuck
+				viaccess_reset_geo_cache(reader, "rejected response");
+
+				ecm88Data = nextEcm;
+				ecm88Len = (int32_t)((ecmData + ecm88OrigLen) - nextEcm);
+				if(cta_lr < 2)
+				{
+					viaccess_log_dbg(reader, D_READER,
+						"[viaccess-reader] ECM attempt=%u candidate=%u failed: short card response (len=%u)",
+						ecm_attempt, ecm_candidate, (unsigned int)cta_lr);
+				}
+				else
+				{
+					uint8_t sw1 = cta_res[cta_lr - 2];
+					uint8_t sw2 = cta_res[cta_lr - 1];
+					if(cta_lr == 2)
+					{
+						viaccess_log_dbg(reader, D_READER,
+							"[viaccess-reader] ECM attempt=%u candidate=%u failed: card responded %02X %02X (len=%u)",
+							ecm_attempt, ecm_candidate, sw1, sw2, (unsigned int)cta_lr);
+					}
+					else if(cta_lr < 4)
+					{
+						viaccess_log_dbg(reader, D_READER,
+							"[viaccess-reader] ECM attempt=%u candidate=%u failed: short card response (len=%u, status=%02X %02X)",
+							ecm_attempt, ecm_candidate, (unsigned int)cta_lr, sw1, sw2);
+					}
+					else if(sw1 == 0x90 || sw1 == 0x91)
+					{
+						viaccess_log_dbg(reader, D_READER,
+							"[viaccess-reader] ECM attempt=%u candidate=%u failed: unexpected card response format (tag=%02X plen=%02X len=%u status=%02X %02X)",
+							ecm_attempt, ecm_candidate, cta_res[0], cta_res[1], (unsigned int)cta_lr, sw1, sw2);
+					}
+					else
+					{
+						viaccess_log_dbg(reader, D_READER,
+							"[viaccess-reader] ECM attempt=%u candidate=%u failed: card responded %02X %02X (len=%u)",
+							ecm_attempt, ecm_candidate, sw1, sw2, (unsigned int)cta_lr);
+					}
+				}
+				snprintf(ea->msglog, MSGLOGSIZE, "key to use is not the current one, trying next ECM");
+
+				// Defer any optional number_ecm refresh until remaining eligible candidates have been tried
+				if(curnumber_ecm > 0)
+				{
+					rejected_long_ecm = true;
+				}
 			}
 		}
 		else
@@ -1609,6 +2111,29 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 
 			return ERROR; /*Lets interupt the loop and exit, because we don't know this ECM type.*/
 		}
+	}
+
+	if(!rc && (skipped_by_number_ecm || rejected_long_ecm) && !retried_ecm_num)
+	{
+		bool changed = false;
+		if(viaccess_maybe_refresh_number_ecm(reader, &changed) != OK)
+		{
+			return ERROR;
+		}
+		if(changed)
+		{
+			viaccess_log_dbg(reader, D_READER,
+				"[viaccess-reader] ECM retrying after ECM-number refresh (attempt=%u -> %u, card=%04X)",
+				ecm_attempt, ecm_attempt + 1, (unsigned int)csystem_data->number_ecm);
+			ea->msglog[0] = '\0';
+			retried_ecm_num = true;
+			goto retry_ecm;
+		}
+	}
+
+	if(!rc)
+	{
+		return ERROR;
 	}
 
 	// Nano D2 0d, 11, 15 -> post AES decrypt CW
@@ -1644,23 +2169,21 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 		}
 	}
 
-	if (has98)
+	if(rc && has98)
 	{
-		if (N98Init == 0)
-		{
-			MakeSubKeys(KeyS, key98Idx);
-			N98Init = 1;
-		}
-
-		uint8_t inp[16];
-		memcpy(inp, ea->cw, 16);
-		N98_decrypt(inp);
-		memcpy(ea->cw, inp, 16);
+		size_t schedule_id = viaccess_nano98_schedule_id(key98Idx);
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] nano 98 schedule=%s",
+			viaccess_nano98_schedule_name(schedule_id));
+		rdr_log_dbg(reader, D_READER, "Decrypting nano 98 encrypted cw.");
+		viaccess_log_dump_dbg(reader, D_ATR, ea->cw, 16, "[viaccess-reader] CW before Nano 98 processing");
+		viaccess_nano98_decrypt(ea->cw, key98Idx);
+		viaccess_log_dump_dbg(reader, D_ATR, ea->cw, 16, "[viaccess-reader] CW after Nano 98 processing");
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] nano 98 processing completed");
 	}
 
-	if (hasE0)
+	if(rc && hasE0)
 	{
-		if (reader->initCA28)
+		if(reader->initCA28)
 		{
 			uint8_t returnedcw[16];
 			memcpy(returnedcw, ea->cw, 16);
@@ -1675,14 +2198,16 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 			des(returnedcw + 8, reader->key_schedule1, 0); // decrypt
 			// returning value
 			memcpy(ea->cw, returnedcw, 16);
+			viaccess_log_dbg(reader, D_READER, "[viaccess-reader] nano E0 processing completed");
 		}
 		else
 		{
+			viaccess_log_dbg(reader, D_READER, "[viaccess-reader] nano E0 processing skipped: CA 28 not initialized");
 			snprintf(ea->msglog, MSGLOGSIZE, "Nano E0 detected, no valid boxkey + deskey defined: no decoding");
 		}
 	}
 
-	if (SubECM == 1)
+	if(rc && SubECM == 1)
 	{
 		uint8_t rw[16];
 		memcpy(rw, ea->cw, 16);
@@ -1690,6 +2215,7 @@ static int32_t viaccess_do_ecm(struct s_reader *reader, const ECM_REQUEST *er, s
 		memcpy(ea->cw + 4, rw, 4);
 		memcpy(ea->cw + 8, rw + 12, 4);
 		memcpy(ea->cw + 12, rw + 8, 4);
+		viaccess_log_dbg(reader, D_READER, "[viaccess-reader] SubECM control-word swap completed");
 	}
 
 	return (rc ? OK : ERROR);
@@ -1959,22 +2485,24 @@ static int32_t viaccess_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 			}
 
 			// check if the provider changes. If yes, set the new one. If not, don't... card will return an error if we do.
-			if(csystem_data->last_geo.provid != emm_provid)
+			if(!csystem_data->last_geo.provid_valid || csystem_data->last_geo.provid != emm_provid)
 			{
+				viaccess_reset_geo_cache(reader, "EMM provider change");
 				write_cmd(insa4, ident);
-				if(cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00)
+				if(cta_lr < 2 || cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00)
 				{
 					rdr_log_dump(reader, insa4, 5, "set provider cmd:");
 					rdr_log_dump(reader, soid, 3, "set provider data:");
-					rdr_log(reader, "update error: %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+					if(cta_lr >= 2)
+					{
+						rdr_log(reader, "update error: %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+					}
 					return ERROR;
 				}
 			}
 
 			// as we are maybe changing the used provider, clear the cache, so the next ecm will re-select the correct one
-			csystem_data->last_geo.provid = 0;
-			csystem_data->last_geo.geo_len = 0;
-			csystem_data->last_geo.geo[0]  = 0;
+			viaccess_reset_geo_cache(reader, "EMM");
 		}
 		else if(emmParsed[0] == 0x9e && emmParsed[1] == 0x20)
 		{
@@ -2076,6 +2604,9 @@ static int32_t viaccess_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 		return ERROR; // error
 	}
 
+	// Ensure cached ECM provider/geo state is invalidated before any EMM card commands
+	viaccess_reset_geo_cache(reader, "EMM");
+
 	if(nano9EData)
 	{
 		if(!nano91Data)
@@ -2085,11 +2616,14 @@ static int32_t viaccess_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 			insf0[4] = nano9EData[1] + 2;
 			write_cmd(insf0, nano9EData);
 
-			if(cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00)
+			if(cta_lr < 2 || cta_res[cta_lr - 2] != 0x90 || cta_res[cta_lr - 1] != 0x00)
 			{
 				rdr_log_dump(reader, insf0, 5, "set adf cmd:");
 				rdr_log_dump(reader, nano9EData, insf0[4] , "set adf data:");
-				rdr_log(reader, "update error: %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+				if(cta_lr >= 2)
+				{
+					rdr_log(reader, "update error: %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+				}
 				return ERROR;
 			}
 		}
@@ -2102,11 +2636,14 @@ static int32_t viaccess_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 			memcpy(insData + nano91Data[1] + 2, nano9EData, nano9EData[1] + 2);
 			write_cmd(insf4, insData);
 
-			if((cta_res[cta_lr - 2] != 0x90 && cta_res[cta_lr - 2] != 0x91) || cta_res[cta_lr - 1] != 0x00)
+			if(cta_lr < 2 || (cta_res[cta_lr - 2] != 0x90 && cta_res[cta_lr - 2] != 0x91) || cta_res[cta_lr - 1] != 0x00)
 			{
 				rdr_log_dump(reader, insf4, 5, "set adf encrypted cmd:");
 				rdr_log_dump(reader, insData, insf4[4], "set adf encrypted data:");
-				rdr_log(reader, "update error: %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+				if(cta_lr >= 2)
+				{
+					rdr_log(reader, "update error: %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+				}
 				return ERROR;
 			}
 		}
@@ -2122,12 +2659,17 @@ static int32_t viaccess_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 		memcpy(insData + ins18Len, nanoF0Data, nanoF0Data[1] + 2);
 		write_cmd(ins18, insData);
 
-		if((cta_res[cta_lr - 2] == 0x90 || cta_res[cta_lr - 2] == 0x91) && cta_res[cta_lr - 1] == 0x00)
+		if(cta_lr >= 2 && (cta_res[cta_lr - 2] == 0x90 || cta_res[cta_lr - 2] == 0x91) && cta_res[cta_lr - 1] == 0x00)
 		{
 			if(nanoA9Data)
 			{
 				add_find_class(reader, emm_provid, nanoA9Data + 2, nanoA9Data[1], 1);
 				rdr_log(reader, "Your subscription data was updated.");
+			}
+			bool changed = false;
+			if(viaccess_maybe_refresh_number_ecm(reader, &changed) != OK)
+			{
+				rdr_log_dbg(reader, D_READER, "EMM: failed to refresh long-ECM number after write");
 			}
 			rc = 1; // written
 		}
@@ -2136,9 +2678,12 @@ static int32_t viaccess_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 			rdr_log_dump(reader, ins18, 5, "set subscription cmd:");
 			rdr_log_dump(reader, insData, ins18[4], "set subscription data:");
 
-			if(!(cta_res[cta_lr -2] == 0x90 && cta_res[cta_lr - 1] == 0x40)) // dont throw softerror 9040 in log!
+			if(cta_lr < 2 || !(cta_res[cta_lr - 2] == 0x90 && cta_res[cta_lr - 1] == 0x40)) // dont throw softerror 9040 in log!
 			{
-				rdr_log(reader, "update error: %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+				if(cta_lr >= 2)
+				{
+					rdr_log(reader, "update error: %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+				}
 			}
 			else
 			{
@@ -2169,37 +2714,43 @@ static int32_t viaccess_do_emm(struct s_reader *reader, EMM_PACKET *ep)
 		memcpy(insData + nano92Data[1] + 2 + nano81Data[1] + 2, nanoF0Data, nanoF0Data[1] + 2);
 		write_cmd(ins1c, insData);
 
-		if((cta_res[cta_lr - 2] == 0x90 || cta_res[cta_lr - 2] == 0x91) && (cta_res[cta_lr - 1] == 0x00 || cta_res[cta_lr - 1] == 0x08))
+		bool emm_written = (cta_lr >= 2 && (cta_res[cta_lr - 2] == 0x90 || cta_res[cta_lr - 2] == 0x91)
+			&& (cta_res[cta_lr - 1] == 0x00 || cta_res[cta_lr - 1] == 0x08));
+		bool emm_sw98 = (cta_lr >= 2 && cta_res[cta_lr - 2] == 0x98 && cta_res[cta_lr - 1] == 0x00);
+
+		if(emm_written)
 		{
 			rdr_log(reader, "update successfully written");
+			rc = 1;
 		}
 
-		if(cta_res[cta_lr - 2] == 0x98  && cta_res[cta_lr - 1] == 0x00 )
+		if(emm_sw98)
 		{
-			static const uint8_t insFAC[] = { 0x87, 0x02, 0x00, 0x00, 0x03 }; // init FAC
-			static uint8_t ins8702_data[] = { 0x00, 0x00, 0x11};
-			static uint8_t ins8704[] = { 0x87, 0x04, 0x00, 0x00, 0x07 };
-			static uint8_t ins8706[] = { 0x87, 0x06, 0x00, 0x00, 0x04 };
-			write_cmd(insFAC, ins8702_data);
-
-			if((cta_res[cta_lr - 2] == 0x90) && (cta_res[cta_lr - 1] == 0x00))
+			if(viaccess_query_number_ecm(reader, true, NULL) != OK)
 			{
-				write_cmd(ins8704, NULL);
-
-				if((cta_res[cta_lr - 2] == 0x90) && (cta_res[cta_lr - 1] == 0x00))
-				{
-					write_cmd(ins8706, NULL);
-
-					if((cta_res[cta_lr - 2] == 0x90) && (cta_res[cta_lr - 1] == 0x00))
-					{
-						csystem_data->last_geo.number_ecm = (cta_res[2] << 8) | (cta_res[3]);
-						rdr_log(reader,  "using ecm #%x for long viaccess ecm", csystem_data->last_geo.number_ecm);
-					}
-				}
+				rdr_log_dbg(reader, D_READER, "EMM: failed to refresh long-ECM number after 98 00");
+			}
+			rc = 1;
+		}
+		else if(emm_written)
+		{
+			bool changed = false;
+			if(viaccess_maybe_refresh_number_ecm(reader, &changed) != OK)
+			{
+				rdr_log_dbg(reader, D_READER, "EMM: failed to refresh long-ECM number after write");
 			}
 		}
-
-		rc = 1;
+		else
+		{
+			if(cta_lr >= 2 && cta_res[cta_lr - 2] == 0x90 && cta_res[cta_lr - 1] == 0x40)
+			{
+				rc = 2; // skipped
+			}
+			else if(cta_lr >= 2)
+			{
+				rdr_log(reader, "update error: %02X %02X", cta_res[cta_lr - 2], cta_res[cta_lr - 1]);
+			}
+		}
 	}
 
 	return rc;
@@ -2223,10 +2774,8 @@ static int32_t viaccess_card_info(struct s_reader *reader)
 	static const uint8_t pin[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04};
 
 	struct viaccess_data *csystem_data = reader->csystem_data;
-
-	csystem_data->last_geo.provid = 0;
-	csystem_data->last_geo.geo_len = 0;
-	csystem_data->last_geo.geo[0] = 0;
+	viaccess_reset_geo_cache(reader, "card information refresh");
+	csystem_data->number_ecm_checked = 0;
 	rdr_log(reader, "card detected");
 	cs_clear_entitlement(reader); //reset the entitlements
 
@@ -2381,29 +2930,33 @@ static int32_t viaccess_card_info(struct s_reader *reader)
 	// return ERROR;
 
 	// Start process init CA 28
-	reader->initCA28=0;
+	viaccess_reset_e0_state(reader);
 	int32_t lenboxkey = reader->boxkey_length;
 	int32_t lendeskey = reader->des_key_length;
 
-	if ((lenboxkey >= 4) && (lendeskey > 0))
+	if((lenboxkey == 4) && (lendeskey >= 16))
 	{
-		uint8_t ins28[] = { 0xCA, 0x28, 0x00, 0x00, 0x04 }; //Init for nanoE0 ca28
-		ins28[4] = (uint8_t) lenboxkey;
+		static const uint8_t ins28[] = { 0xCA, 0x28, 0x00, 0x00, 0x04 }; // Init for nanoE0 ca28
 		uint8_t ins28_data[4];
-		memcpy(ins28_data, reader->boxkey, 4);
+		memcpy(ins28_data, reader->boxkey, sizeof(ins28_data));
 		write_cmd(ins28, ins28_data); // unlock card to reply on E002xxyy
-		if((cta_res[cta_lr - 2] == 0x90) && (cta_res[cta_lr - 1] == 0))
+		if(cta_lr >= 2 && (cta_res[cta_lr - 2] == 0x90) && (cta_res[cta_lr - 1] == 0))
 		{
 			rdr_log(reader, "CA 28 initialisation successful!");
 			// init 3DES key
 			des_set_key(reader->des_key, reader->key_schedule1);
-			des_set_key(reader->des_key+8, reader->key_schedule2);
-			reader->initCA28=1;
+			des_set_key(reader->des_key + 8, reader->key_schedule2);
+			reader->initCA28 = 1;
 		}
 		else
 		{
 			rdr_log(reader, "CA 28 initialisation failed! CA 28 refused");
 		}
+	}
+	else if((lenboxkey > 0) || (lendeskey > 0))
+	{
+		rdr_log(reader, "CA 28 initialisation skipped: invalid key length (boxkey=%d, deskey=%d; expected 4 and >=16)",
+			lenboxkey, lendeskey);
 	}
 	//end process init CA 28
 
@@ -2547,6 +3100,7 @@ const struct s_cardsystem reader_viaccess =
 	.do_ecm            = viaccess_do_ecm,
 	.card_info         = viaccess_card_info,
 	.card_init         = viaccess_card_init,
+	.card_done         = viaccess_card_done,
 	.get_emm_type      = viaccess_get_emm_type,
 	.get_emm_filter    = viaccess_get_emm_filter,
 };

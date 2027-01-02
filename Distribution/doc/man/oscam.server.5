@@ -205,12 +205,12 @@ RSA key for Nagravision/Tiger SCs, CAM key data for Irdeto SCs, Conax SCs, defau
 .PP
 \fBdeskey\fP = \fBDES key\fP
 .RS 3n
-DES key for Viaccess SCs post-processing, default:none
+DES key for Viaccess SCs post-processing (at least 16 bytes for CA 28 / Nano E0), default:none
 .RE
 .PP
 \fBboxkey\fP = \fBbox key\fP
 .RS 3n
-box key for Nagravision SCs / CAM key for Irdeto SCs
+box key for Nagravision SCs / CAM key for Irdeto SCs / 4-byte CAM ID for Viaccess SCs (CA 28 / Nano E0)
 .RE
 .PP
 \fBpincode\fP = \fBpincode\fP
@@ -245,6 +245,18 @@ set NDS Videoguard version
   \fB1\fP = NDS Videoguard 1
  \fB12\fP = NDS Videoguard 1+
   \fB2\fP = NDS Videoguard 2
+.RE
+.PP
+\fBecmending\fP = \fB0\fP|\fB1\fP
+.RS 3n
+Select which provider-nano ending to skip for long Viaccess ECMs when the card reports an ECM number.
+.br
+0 = skip ending 01 (default, preserves existing selection); 1 = skip ending 00 (alternate historical selection).
+.br
+All other ending values, including FF, remain eligible in both modes. The card ECM number must still match.
+.br
+This is the last byte of the provider nano, not the last byte of the complete ECM.
+Short ECMs and cards without a reported ECM number are unaffected. Valid for physical Viaccess readers only.
 .RE
 .PP
 \fBaeskeys\fP = \fBCAID #0\fP@\fBprovid\fP:\fBAES key #0 CAID #0\fP[,\fBAES key #1 CAID #0\fP],...[;\fBCAID #1\fP@\fBprovid\fP:\fBAES key #0 CAID #1\fP[,\fBAES key #1 CAID #1\fP],...]...
